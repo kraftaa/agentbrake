@@ -1,0 +1,17 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    command: ["postgres", "-c", "track_commit_timestamp=on"]
+    environment:
+      POSTGRES_DB: agentbrake
+      POSTGRES_USER: agentbrake
+      POSTGRES_PASSWORD: agentbrake
+    ports:
+      - "55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentbrake -d agentbrake"]
+      interval: 1s
+      timeout: 3s
+      retries: 20
+    tmpfs:
+      - /var/lib/postgresql/data
