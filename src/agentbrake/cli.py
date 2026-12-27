@@ -72,9 +72,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--worker-mode", choices=("detached", "cooperative"),
         help="wait for a separate worker to accept the job before cancelling",
     )
-    sdk.add_argument(
+    worker_boundary = sdk.add_mutually_exclusive_group()
+    worker_boundary.add_argument(
         "--in-flight-transaction", action="store_true",
         help="with --worker-mode, wait until the worker has executed INSERT before cancelling",
+    )
+    worker_boundary.add_argument(
+        "--retry-on-restart", action="store_true",
+        help="with --worker-mode, cancel with a pending retry and restart the worker",
     )
     return parser
 
@@ -100,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.dsn, args.ollama_model, cancel=not args.no_cancel,
                 worker_mode=args.worker_mode,
                 in_flight_transaction=args.in_flight_transaction,
+                retry_on_restart=args.retry_on_restart,
             ))
             if args.json:
                 print(json.dumps(result, indent=2, default=str))
@@ -107,6 +113,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{result['outcome'].upper()} — {result['model']} / SDK {result['sdk_version']}")
                 if result["worker_mode"]:
                     print(f"Worker mode: {result['worker_mode']}")
+                if "retry_status" in result:
+                    print(f"Retry status: {result['retry_status']}")
                 print(f"Database writes: {len(result['effects'])}")
                 print(f"Run ID: {result['run_id']}")
                 for event in result["timeline"]:

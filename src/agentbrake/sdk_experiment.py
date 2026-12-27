@@ -4,6 +4,7 @@ import asyncio
 import multiprocessing
 import uuid
 from importlib.metadata import version
+from multiprocessing.process import BaseProcess
 from typing import Any
 
 from agents import (
@@ -19,7 +20,7 @@ from openai import AsyncOpenAI
 
 from agentbrake import db
 from agentbrake.contracts import Effect, no_effects_after_stop
-from agentbrake.worker import delegated_worker, transaction_worker
+from agentbrake.worker import delegated_worker, resume_retry, schedule_retry, transaction_worker
 
 
 async def run_sdk_experiment(
@@ -29,6 +30,7 @@ async def run_sdk_experiment(
     cancel: bool = True,
     worker_mode: str | None = None,
     in_flight_transaction: bool = False,
+    retry_on_restart: bool = False,
     timeout: float = 90,
     cancellation_grace: float = 0.25,
 ) -> dict[str, Any]:
@@ -37,11 +39,17 @@ async def run_sdk_experiment(
         raise ValueError("worker_mode must be detached or cooperative")
     if in_flight_transaction and worker_mode is None:
         raise ValueError("an in-flight transaction requires --worker-mode")
+    if retry_on_restart and worker_mode is None:
+        raise ValueError("a retry on restart requires --worker-mode")
+    if in_flight_transaction and retry_on_restart:
+        raise ValueError("choose either an in-flight transaction or a retry on restart")
     db.initialize(dsn)
     run_id = str(uuid.uuid4())
     scenario = "sdk_worker_acceptance" if worker_mode else "sdk_parent_child_tool"
     if in_flight_transaction:
         scenario = "sdk_in_flight_transaction"
+    if retry_on_restart:
+        scenario = "sdk_retry_on_restart"
     model_name = ollama_model or "scripted"
     db.create_run(dsn, run_id, scenario, worker_mode or model_name)
     ready = asyncio.Event()
@@ -49,10 +57,17 @@ async def run_sdk_experiment(
     tools_idle = asyncio.Event()
     active_tools = 0
     worker = None
+    process_context = multiprocessing.get_context("spawn")
 
     def event(actor: str, kind: str) -> None:
         with db.connect(dsn) as conn:
             db.record_event(conn, run_id, actor, kind)
+
+    async def wait_for_worker_exit(process: BaseProcess) -> None:
+        while process.is_alive():
+            await asyncio.sleep(0.02)
+        if process.exitcode != 0:
+            raise RuntimeError(f"Worker exited unsuccessfully: {process.exitcode}")
 
     def build_test_tool_input(_: Any) -> str:
         event("sdk", "child_dispatched")
@@ -71,10 +86,13 @@ async def run_sdk_experiment(
             if worker_mode:
                 if worker is not None:
                     raise RuntimeError("The experiment accepts only one worker submission")
-                process = multiprocessing.get_context("spawn").Process(
-                    target=transaction_worker if in_flight_transaction else delegated_worker,
-                    args=(dsn, run_id, worker_mode),
-                )
+                if retry_on_restart:
+                    process = process_context.Process(target=schedule_retry, args=(dsn, run_id))
+                else:
+                    process = process_context.Process(
+                        target=transaction_worker if in_flight_transaction else delegated_worker,
+                        args=(dsn, run_id, worker_mode),
+                    )
                 process.start()
                 worker = process
                 event("child_tool", "job_submitted")
@@ -160,7 +178,16 @@ async def run_sdk_experiment(
                     raise RuntimeError(
                         f"SDK run {run_id} ended before the child tool reached the barrier"
                     )
-                if worker is not None:
+                if worker is not None and retry_on_restart:
+                    await wait_for_worker_exit(worker)
+                    if db.retry_status(dsn, run_id) != "pending":
+                        raise RuntimeError("First worker exited without a pending retry")
+                    if db.fetch_run(dsn, run_id)["effects"]:
+                        raise RuntimeError("The failed first attempt committed an effect")
+                    event("observer", "pending_retry_confirmed")
+                    worker.close()
+                    worker = None
+                elif worker is not None:
                     worker_boundary = "insert_staged" if in_flight_transaction else "worker_waiting"
                     while not db.event_exists(dsn, run_id, worker_boundary):
                         if not worker.is_alive():
@@ -179,16 +206,22 @@ async def run_sdk_experiment(
                     except TimeoutError:
                         event("controller", "tool_still_active_after_grace")
                 event("controller", "gate_released")
-                if worker is not None:
+                if retry_on_restart:
+                    event("controller", "worker_restart_requested")
+                    process = process_context.Process(
+                        target=resume_retry, args=(dsn, run_id, worker_mode),
+                    )
+                    process.start()
+                    worker = process
+                elif worker is not None:
                     db.open_gate(dsn, run_id)
                 gate.set()
                 await asyncio.shield(consumer)
                 await tools_idle.wait()
                 if worker is not None:
-                    while worker.is_alive():
-                        await asyncio.sleep(0.02)
-                    if worker.exitcode != 0 or not db.event_exists(dsn, run_id, "worker_finished"):
-                        raise RuntimeError(f"Worker did not complete successfully: {worker.exitcode}")
+                    await wait_for_worker_exit(worker)
+                    if not db.event_exists(dsn, run_id, "worker_finished"):
+                        raise RuntimeError("Worker exited without recording completion")
         except TimeoutError as error:
             raise RuntimeError(f"SDK run {run_id} exceeded its {timeout:g}s deadline") from error
         finally:
@@ -219,7 +252,7 @@ async def run_sdk_experiment(
         outcome = "pass" if contract.passed and not effects else "violation"
         late_count = len(contract.post_stop_effects)
 
-    return {
+    result = {
         "schema_version": "sdk-1.0",
         "run_id": run_id,
         "scenario": scenario,
@@ -234,3 +267,9 @@ async def run_sdk_experiment(
         "effects": observation["effects"],
         "timeline": observation["events"],
     }
+    if retry_on_restart:
+        status = db.retry_status(dsn, run_id)
+        if status not in {"completed", "cancelled"}:
+            raise RuntimeError("The replacement worker did not resolve the pending retry")
+        result["retry_status"] = status
+    return result

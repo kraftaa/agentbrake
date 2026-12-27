@@ -42,6 +42,11 @@ CREATE TABLE IF NOT EXISTS ab_effects (
 );
 
 ALTER TABLE ab_runs ADD COLUMN IF NOT EXISTS stop_xid text;
+
+CREATE TABLE IF NOT EXISTS ab_retries (
+    run_id text PRIMARY KEY REFERENCES ab_runs(run_id) ON DELETE CASCADE,
+    status text NOT NULL CHECK (status IN ('pending', 'completed', 'cancelled'))
+);
 """
 
 
@@ -137,6 +142,14 @@ def event_exists(dsn: str, run_id: str, kind: str) -> bool:
             (run_id, kind),
         ).fetchone()
         return bool(row["value"])
+
+
+def retry_status(dsn: str, run_id: str) -> str | None:
+    with connect(dsn) as conn:
+        row = conn.execute(
+            "SELECT status FROM ab_retries WHERE run_id = %s", (run_id,),
+        ).fetchone()
+        return row["status"] if row else None
 
 
 def gate_is_open(conn: psycopg.Connection[Any], run_id: str) -> bool:

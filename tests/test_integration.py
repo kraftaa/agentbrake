@@ -111,3 +111,38 @@ def test_sdk_cancel_after_insert_before_commit(
     assert kinds.index(terminal_event) < kinds.index("worker_finished")
     for effect in result["effects"]:
         assert result["stop_committed_at"] < effect["committed_at"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "cancel", "outcome", "status", "effect_count"),
+    [
+        ("detached", True, "violation", "completed", 1),
+        ("cooperative", True, "pass", "cancelled", 0),
+        ("cooperative", False, "pass", "completed", 1),
+    ],
+)
+def test_pending_retry_after_worker_restart(
+    mode: str, cancel: bool, outcome: str, status: str, effect_count: int,
+) -> None:
+    pytest.importorskip("agents", reason="install the sdk extra to test real delegation")
+    from agentbrake.sdk_experiment import run_sdk_experiment
+
+    result = asyncio.run(run_sdk_experiment(
+        DSN, worker_mode=mode, retry_on_restart=True, cancel=cancel, timeout=15,
+    ))
+    assert result["scenario"] == "sdk_retry_on_restart"
+    assert result["outcome"] == outcome
+    assert result["retry_status"] == status
+    assert len(result["effects"]) == effect_count
+    assert result["post_stop_effects"] == (effect_count if cancel else None)
+    kinds = [event["kind"] for event in result["timeline"]]
+    assert kinds.index("retry_scheduled") < kinds.index("pending_retry_confirmed")
+    assert kinds.index("pending_retry_confirmed") < kinds.index("worker_restart_requested")
+    if cancel:
+        assert kinds.index("pending_retry_confirmed") < kinds.index("sdk_cancel_called")
+        assert kinds.index("sdk_cancel_called") < kinds.index("tool_cancelled")
+        assert kinds.index("tool_cancelled") < kinds.index("worker_restart_requested")
+        for effect in result["effects"]:
+            assert result["stop_committed_at"] < effect["committed_at"]
+    assert kinds.index("worker_restart_requested") < kinds.index("retry_worker_started")
+    assert kinds.index("retry_worker_started") < kinds.index(f"retry_{status}")

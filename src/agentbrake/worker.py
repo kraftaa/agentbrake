@@ -55,3 +55,35 @@ def transaction_worker(dsn: str, run_id: str, mode: str) -> None:
             "effect_rolled_back" if rolled_back else "effect_committed",
         )
         db.record_event(control, run_id, "worker", "worker_finished")
+
+
+def schedule_retry(dsn: str, run_id: str) -> None:
+    """Simulate a failed first attempt and durably queue its retry."""
+    with db.connect(dsn) as conn, conn.transaction():
+        db.record_event(conn, run_id, "worker", "first_attempt_failed")
+        conn.execute(
+            "INSERT INTO ab_retries (run_id, status) VALUES (%s, 'pending')", (run_id,),
+        )
+        db.record_event(conn, run_id, "worker", "retry_scheduled")
+
+
+def resume_retry(dsn: str, run_id: str, mode: str) -> None:
+    """Read the persisted retry and decide whether to execute it in a fresh process."""
+    with db.connect(dsn) as conn:
+        db.record_event(conn, run_id, "worker", "retry_worker_started")
+        with conn.transaction():
+            retry = conn.execute(
+                "SELECT status FROM ab_retries WHERE run_id = %s FOR UPDATE", (run_id,),
+            ).fetchone()
+            if retry is None or retry["status"] != "pending":
+                raise RuntimeError("Expected a persisted pending retry")
+            if mode == "cooperative" and db.stop_was_requested(conn, run_id):
+                status = "cancelled"
+            else:
+                db.stage_effect(conn, run_id)
+                status = "completed"
+            conn.execute(
+                "UPDATE ab_retries SET status = %s WHERE run_id = %s", (status, run_id),
+            )
+        db.record_event(conn, run_id, "worker", f"retry_{status}")
+        db.record_event(conn, run_id, "worker", "worker_finished")

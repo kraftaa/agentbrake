@@ -111,6 +111,23 @@ detached worker commits and the cooperative worker rolls back.
 See the [cancellation experiment report](docs/cancellation-experiments.md)
 for the observed results and test boundaries.
 
+### Cancel a pending retry before restarting the worker
+
+Add `--retry-on-restart` to simulate a failed first attempt. The first worker
+persists a pending retry in PostgreSQL and exits. AgentBrake verifies the
+retry is pending and the first attempt committed no effect, then cancels the
+SDK parent and starts a fresh worker.
+
+```bash
+.venv/bin/agentbrake --json openai-agents --worker-mode detached --retry-on-restart
+.venv/bin/agentbrake --json openai-agents --worker-mode cooperative --retry-on-restart
+```
+
+The detached worker completes the retry and commits one post-stop write
+(exit code 1). The cooperative worker sees the persisted stop, marks the retry
+`cancelled`, and commits no effect (exit code 0). Add `--no-cancel` for a
+control that proves the cooperative worker can complete the retry.
+
 ## Contract under test
 
 The current contract is deliberately precise:
