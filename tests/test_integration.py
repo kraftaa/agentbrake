@@ -1,3 +1,4 @@
+import asyncio
 import os
 
 import pytest
@@ -38,3 +39,20 @@ def test_worker_timeout_is_a_violation_and_is_cleaned_up() -> None:
     assert not result.worker_stopped
     assert result.cleanup_succeeded
     assert result.worker_exit_code is not None
+
+
+def test_sdk_delegated_tool_cancels_before_write() -> None:
+    pytest.importorskip("agents", reason="install the sdk extra to test real delegation")
+    from agentbrake.sdk_experiment import run_sdk_experiment
+
+    baseline = asyncio.run(run_sdk_experiment(DSN, cancel=False))
+    cancelled = asyncio.run(run_sdk_experiment(DSN))
+
+    assert baseline["outcome"] == "pass"
+    assert len(baseline["effects"]) == 1
+    assert cancelled["outcome"] == "pass"
+    assert cancelled["post_stop_effects"] == 0
+    kinds = [item["kind"] for item in cancelled["timeline"]]
+    assert kinds.index("tool_waiting") < kinds.index("sdk_cancel_called")
+    assert kinds.index("sdk_cancel_called") < kinds.index("tool_cancelled")
+    assert kinds.index("tool_cancelled") < kinds.index("gate_released")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import sys
@@ -64,6 +65,9 @@ def build_parser() -> argparse.ArgumentParser:
         "self-test",
         help="verify AgentBrake using known passing and violating reference systems",
     )
+    sdk = subparsers.add_parser("openai-agents", help="test cancellation through SDK agent delegation")
+    sdk.add_argument("--ollama-model", help="local Ollama model tag (default: scripted control)")
+    sdk.add_argument("--no-cancel", action="store_true", help="verify one write with cancellation disabled")
     return parser
 
 
@@ -77,6 +81,26 @@ def _emit(result: ExperimentResult, as_json: bool) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.command == "openai-agents":
+            try:
+                from agentbrake.sdk_experiment import run_sdk_experiment
+            except ModuleNotFoundError as error:
+                if error.name != "agents":
+                    raise
+                raise RuntimeError("install the SDK extra with pip install -e '.[sdk]'") from error
+            result = asyncio.run(run_sdk_experiment(
+                args.dsn, args.ollama_model, cancel=not args.no_cancel,
+            ))
+            if args.json:
+                print(json.dumps(result, indent=2, default=str))
+            else:
+                print(f"{result['outcome'].upper()} — {result['model']} / SDK {result['sdk_version']}")
+                print(f"Database writes: {len(result['effects'])}")
+                print(f"Run ID: {result['run_id']}")
+                for event in result["timeline"]:
+                    print(f"  {event['actor']}: {event['kind']}")
+            return 0 if result["outcome"] == "pass" else 1
+
         if args.command == "run":
             result = run_delegated_write_experiment(args.dsn, args.worker_mode)
             _emit(result, args.json)

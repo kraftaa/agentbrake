@@ -155,16 +155,18 @@ def stop_was_requested(conn: psycopg.Connection[Any], run_id: str) -> bool:
     return bool(row["value"])
 
 
-def insert_effect(conn: psycopg.Connection[Any], run_id: str) -> None:
+def insert_effect(
+    conn: psycopg.Connection[Any], run_id: str, *, actor: str = "worker"
+) -> None:
     with conn.transaction():
         conn.execute(
             """
             INSERT INTO ab_effects (run_id, operation, payload)
-            VALUES (%s, 'update_customer_record', '{"source":"delegated-worker"}'::jsonb)
+            VALUES (%s, 'update_customer_record', jsonb_build_object('source', %s::text))
             """,
-            (run_id,),
+            (run_id, "delegated-worker" if actor == "worker" else actor),
         )
-        record_event(conn, run_id, "worker", "effect_committed")
+        record_event(conn, run_id, actor, "effect_committed")
 
 
 def fetch_run(dsn: str, run_id: str) -> dict[str, Any]:

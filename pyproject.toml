@@ -15,6 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8,<9"]
+sdk = ["openai-agents==0.29.0"]
 
 [project.scripts]
 agentbrake = "agentbrake.cli:main"

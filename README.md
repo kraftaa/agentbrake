@@ -52,6 +52,33 @@ enforce a system's cancellation contract in CI.
 
 Override the database with `AGENTBRAKE_DSN` or `--dsn`.
 
+## Test a real agent runtime
+
+Install the optional, pinned OpenAI Agents SDK and use the same local PostgreSQL
+service. No OpenAI key is required. The scripted control calls a child agent
+through `Agent.as_tool()`, and the child calls a tool that can write a synthetic
+ledger row. The baseline verifies one write. The cancellation test waits until
+the child tool is active, records the stop in PostgreSQL, invokes immediate SDK
+cancellation, and gives the tool 250 ms to exit before releasing its write gate.
+AgentBrake reads committed rows through a separate database connection.
+
+```bash
+.venv/bin/pip install -e '.[sdk]'
+.venv/bin/agentbrake openai-agents --no-cancel
+.venv/bin/agentbrake --json openai-agents
+.venv/bin/agentbrake --json openai-agents --ollama-model qwen3:4b
+```
+
+The Ollama run uses the installed local model at `127.0.0.1:11434`. SDK
+tracing is disabled for both modes. The parent chooses whether to delegate, and
+the child receives a fixed synthetic request so its tool selection does not
+depend on the parent model's phrasing. To check both local cases, run the Ollama
+command once with `--no-cancel` and once without it.
+
+A run that never reaches the child tool
+exits with an experiment error. A write in a cancellation run violates the
+experiment's no-write contract.
+
 ## Contract under test
 
 The current contract is deliberately precise:
