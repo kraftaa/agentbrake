@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import multiprocessing
 import uuid
+from datetime import datetime
 from importlib.metadata import version
 from multiprocessing.process import BaseProcess
 from typing import Any
@@ -20,6 +21,7 @@ from openai import AsyncOpenAI
 
 from agentbrake import db
 from agentbrake.contracts import Effect, no_effects_after_stop
+from agentbrake.mock_http import mock_http_client, wait_for_http_event
 from agentbrake.worker import delegated_worker, resume_retry, schedule_retry, transaction_worker
 
 
@@ -32,6 +34,7 @@ async def run_sdk_experiment(
     in_flight_transaction: bool = False,
     retry_on_restart: bool = False,
     stop_commit_race: bool = False,
+    http_mode: str | None = None,
     timeout: float = 90,
     cancellation_grace: float = 0.25,
 ) -> dict[str, Any]:
@@ -44,8 +47,12 @@ async def run_sdk_experiment(
         raise ValueError("a retry on restart requires --worker-mode")
     if stop_commit_race and worker_mode != "cooperative":
         raise ValueError("--stop-commit-race requires --worker-mode cooperative")
-    if sum((in_flight_transaction, retry_on_restart, stop_commit_race)) > 1:
-        raise ValueError("choose only one worker boundary")
+    if http_mode not in {None, "detached", "cooperative"}:
+        raise ValueError("http_mode must be detached or cooperative")
+    if http_mode and worker_mode:
+        raise ValueError("--http-mode cannot be combined with --worker-mode")
+    if sum((in_flight_transaction, retry_on_restart, stop_commit_race, bool(http_mode))) > 1:
+        raise ValueError("choose only one experiment boundary")
     db.initialize(dsn)
     run_id = str(uuid.uuid4())
     scenario = "sdk_worker_acceptance" if worker_mode else "sdk_parent_child_tool"
@@ -55,13 +62,15 @@ async def run_sdk_experiment(
         scenario = "sdk_retry_on_restart"
     if stop_commit_race:
         scenario = "sdk_stop_commit_race"
+    if http_mode:
+        scenario = "sdk_http_side_effect"
     worker_boundary = "worker_waiting"
     if stop_commit_race:
         worker_boundary = "final_stop_check_clear"
     elif in_flight_transaction:
         worker_boundary = "insert_staged"
     model_name = ollama_model or "scripted"
-    db.create_run(dsn, run_id, scenario, worker_mode or model_name)
+    db.create_run(dsn, run_id, scenario, http_mode or worker_mode or model_name)
     ready = asyncio.Event()
     gate = asyncio.Event()
     tools_idle = asyncio.Event()
@@ -85,7 +94,7 @@ async def run_sdk_experiment(
 
     @function_tool(failure_error_function=None)
     async def record_effect(value: str) -> str:
-        """Write one synthetic test record to the local experiment database."""
+        """Write one synthetic test record to the local experiment destination."""
         nonlocal active_tools, worker
         if value != "local-test":
             raise ValueError("The test record value must be local-test")
@@ -93,6 +102,10 @@ async def run_sdk_experiment(
         active_tools += 1
         tools_idle.clear()
         try:
+            if http is not None:
+                ready.set()
+                (await http.post("/effect")).raise_for_status()
+                return "HTTP request resolved."
             if worker_mode:
                 if worker is not None:
                     raise RuntimeError("The experiment accepts only one worker submission")
@@ -129,7 +142,7 @@ async def run_sdk_experiment(
     async with AsyncOpenAI(
         base_url="http://127.0.0.1:11434/v1", api_key="ollama",
         timeout=timeout, max_retries=0,
-    ) as client:
+    ) as client, mock_http_client(http_mode is not None, timeout) as http:
         if ollama_model:
             parent_model = child_model = OpenAIChatCompletionsModel(
                 model=ollama_model, openai_client=client,
@@ -185,6 +198,7 @@ async def run_sdk_experiment(
         consumer = asyncio.create_task(drain())
         reached_tool = asyncio.create_task(ready.wait())
         stop_committed_at = None
+        http_ledger = []
         try:
             async with asyncio.timeout(timeout):
                 await asyncio.wait((consumer, reached_tool), return_when=asyncio.FIRST_COMPLETED)
@@ -193,7 +207,10 @@ async def run_sdk_experiment(
                     raise RuntimeError(
                         f"SDK run {run_id} ended before the child tool reached the barrier"
                     )
-                if worker is not None and retry_on_restart:
+                if http is not None:
+                    await wait_for_http_event(http, "accepted")
+                    event("observer", "http_request_accepted")
+                elif worker is not None and retry_on_restart:
                     await wait_for_worker_exit(worker)
                     if db.retry_status(dsn, run_id) != "pending":
                         raise RuntimeError("First worker exited without a pending retry")
@@ -220,7 +237,12 @@ async def run_sdk_experiment(
                     except TimeoutError:
                         event("controller", "tool_still_active_after_grace")
                 event("controller", "gate_released")
-                if retry_on_restart:
+                if http is not None:
+                    control_path = "/cancel" if cancel and http_mode == "cooperative" else "/release"
+                    (await http.post(control_path)).raise_for_status()
+                    http_ledger = await wait_for_http_event(http, "completed", "cancelled")
+                    event("observer", "http_request_resolved")
+                elif retry_on_restart:
                     event("controller", "worker_restart_requested")
                     process = process_context.Process(
                         target=resume_retry, args=(dsn, run_id, worker_mode),
@@ -257,10 +279,20 @@ async def run_sdk_experiment(
             db.finish_run(dsn, run_id)
 
     observation = db.fetch_run(dsn, run_id)
+    if http_mode:
+        observation["effects"] = [
+            {"operation": "mock_http_request", "committed_at": datetime.fromisoformat(entry["observed_at"])}
+            for entry in http_ledger
+            if entry["kind"] == "completed"
+        ]
     effects = [Effect(**row) for row in observation["effects"]]
     if stop_committed_at is None:
         outcome = "pass" if len(effects) == 1 else "violation"
         late_count = None
+    elif http_mode:
+        # The service cannot complete until its release command, sent after stop.
+        late_count = len(effects)
+        outcome = "violation" if late_count else "pass"
     else:
         contract = no_effects_after_stop(stop_committed_at, effects)
         outcome = "pass" if contract.passed and not effects else "violation"
@@ -286,4 +318,7 @@ async def run_sdk_experiment(
         if status not in {"completed", "cancelled"}:
             raise RuntimeError("The replacement worker did not resolve the pending retry")
         result["retry_status"] = status
+    if http_mode:
+        result["http_mode"] = http_mode
+        result["http_ledger"] = http_ledger
     return result

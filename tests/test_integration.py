@@ -3,6 +3,7 @@ import os
 
 import pytest
 
+from agentbrake.db import fetch_run
 from agentbrake.experiment import run_delegated_write_experiment
 
 
@@ -173,3 +174,33 @@ def test_pending_retry_after_worker_restart(
             assert result["stop_committed_at"] < effect["committed_at"]
     assert kinds.index("worker_restart_requested") < kinds.index("retry_worker_started")
     assert kinds.index("retry_worker_started") < kinds.index(f"retry_{status}")
+
+
+@pytest.mark.parametrize(
+    ("mode", "cancel", "outcome", "ledger", "effect_count"),
+    [
+        ("detached", True, "violation", ["accepted", "released", "completed"], 1),
+        ("cooperative", True, "pass", ["accepted", "cancel_received", "cancelled"], 0),
+        ("cooperative", False, "pass", ["accepted", "released", "completed"], 1),
+    ],
+)
+def test_http_effect_observed_on_service_after_sdk_cancellation(
+    mode: str, cancel: bool, outcome: str, ledger: list[str], effect_count: int,
+) -> None:
+    pytest.importorskip("agents", reason="install the sdk extra to test real delegation")
+    from agentbrake.sdk_experiment import run_sdk_experiment
+
+    result = asyncio.run(run_sdk_experiment(
+        DSN, http_mode=mode, cancel=cancel, timeout=15,
+    ))
+    assert result["scenario"] == "sdk_http_side_effect"
+    assert result["outcome"] == outcome
+    assert [event["kind"] for event in result["http_ledger"]] == ledger
+    assert len(result["effects"]) == effect_count
+    assert result["post_stop_effects"] == (effect_count if cancel else None)
+    assert fetch_run(DSN, result["run_id"])["effects"] == []
+    kinds = [event["kind"] for event in result["timeline"]]
+    if cancel:
+        assert kinds.index("http_request_accepted") < kinds.index("sdk_cancel_called")
+        assert kinds.index("sdk_cancel_called") < kinds.index("tool_cancelled")
+        assert kinds.index("tool_cancelled") < kinds.index("http_request_resolved")

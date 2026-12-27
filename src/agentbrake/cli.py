@@ -85,6 +85,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--stop-commit-race", action="store_true",
         help="with cooperative worker mode, cancel between the final stop check and COMMIT",
     )
+    worker_boundary.add_argument(
+        "--http-mode", choices=("detached", "cooperative"),
+        help="test an accepted request against a separate loopback HTTP service",
+    )
     return parser
 
 
@@ -111,6 +115,7 @@ def main(argv: list[str] | None = None) -> int:
                 in_flight_transaction=args.in_flight_transaction,
                 retry_on_restart=args.retry_on_restart,
                 stop_commit_race=args.stop_commit_race,
+                http_mode=args.http_mode,
             ))
             if args.json:
                 print(json.dumps(result, indent=2, default=str))
@@ -120,7 +125,14 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"Worker mode: {result['worker_mode']}")
                 if "retry_status" in result:
                     print(f"Retry status: {result['retry_status']}")
-                print(f"Database writes: {len(result['effects'])}")
+                if "http_ledger" in result:
+                    print(f"HTTP mode: {result['http_mode']}")
+                    print(f"Completed HTTP effects: {len(result['effects'])}")
+                    print("HTTP service ledger: " + " → ".join(
+                        entry["kind"] for entry in result["http_ledger"]
+                    ))
+                else:
+                    print(f"Database writes: {len(result['effects'])}")
                 print(f"Run ID: {result['run_id']}")
                 for event in result["timeline"]:
                     print(f"  {event['actor']}: {event['kind']}")

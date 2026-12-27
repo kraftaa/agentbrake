@@ -141,6 +141,24 @@ commits using the result of its earlier check. Expect one post-stop write
 and exit code 1. The `--in-flight-transaction` cooperative case pauses
 before the check and provides the rollback comparison.
 
+### Cancel while an HTTP request is in flight
+
+```bash
+.venv/bin/agentbrake --json openai-agents --http-mode detached
+.venv/bin/agentbrake --json openai-agents --http-mode cooperative
+```
+
+The SDK tool sends a request to a mock service listening on an ephemeral
+loopback port. AgentBrake reads the service's `/ledger` endpoint to confirm
+acceptance, cancels the SDK parent, and then releases the held request.
+Detached mode returns one completed side effect and exits 1. Cooperative mode
+sends an explicit HTTP cancellation command before the mock service finishes,
+so it returns zero completed effects and exits 0. Use `--no-cancel` to let
+the cooperative service complete normally.
+
+JSON includes the service's ordered `http_ledger`. PostgreSQL still records the
+controller timeline. The HTTP completion verdict comes from the service ledger.
+
 ## Contract under test
 
 The current contract is deliberately precise:
