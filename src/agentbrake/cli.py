@@ -72,6 +72,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--worker-mode", choices=("detached", "cooperative"),
         help="wait for a separate worker to accept the job before cancelling",
     )
+    sdk.add_argument(
+        "--in-flight-transaction", action="store_true",
+        help="with --worker-mode, wait until the worker has executed INSERT before cancelling",
+    )
     return parser
 
 
@@ -95,6 +99,7 @@ def main(argv: list[str] | None = None) -> int:
             result = asyncio.run(run_sdk_experiment(
                 args.dsn, args.ollama_model, cancel=not args.no_cancel,
                 worker_mode=args.worker_mode,
+                in_flight_transaction=args.in_flight_transaction,
             ))
             if args.json:
                 print(json.dumps(result, indent=2, default=str))

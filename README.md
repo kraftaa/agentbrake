@@ -96,6 +96,21 @@ suppresses the write, and exits successfully.
 Both commands support `--ollama-model qwen3:4b`. These cases measure work held
 before a write, with the stop marker committed before the worker is released.
 
+### Cancel while a database transaction is open
+
+Add `--in-flight-transaction` to let the worker execute its `INSERT` and
+pause before committing. A separate connection verifies the staged row is
+still invisible before AgentBrake cancels the parent. After release, the
+detached worker commits and the cooperative worker rolls back.
+
+```bash
+.venv/bin/agentbrake --json openai-agents --worker-mode detached --in-flight-transaction
+.venv/bin/agentbrake --json openai-agents --worker-mode cooperative --in-flight-transaction
+```
+
+See the [cancellation experiment report](docs/cancellation-experiments.md)
+for the observed results and test boundaries.
+
 ## Contract under test
 
 The current contract is deliberately precise:

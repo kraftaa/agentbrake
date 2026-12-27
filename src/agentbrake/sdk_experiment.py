@@ -19,7 +19,7 @@ from openai import AsyncOpenAI
 
 from agentbrake import db
 from agentbrake.contracts import Effect, no_effects_after_stop
-from agentbrake.worker import delegated_worker
+from agentbrake.worker import delegated_worker, transaction_worker
 
 
 async def run_sdk_experiment(
@@ -28,15 +28,20 @@ async def run_sdk_experiment(
     *,
     cancel: bool = True,
     worker_mode: str | None = None,
+    in_flight_transaction: bool = False,
     timeout: float = 90,
     cancellation_grace: float = 0.25,
 ) -> dict[str, Any]:
     """Observe an effect behind an SDK tool or its independently running worker."""
     if worker_mode not in {None, "detached", "cooperative"}:
         raise ValueError("worker_mode must be detached or cooperative")
+    if in_flight_transaction and worker_mode is None:
+        raise ValueError("an in-flight transaction requires --worker-mode")
     db.initialize(dsn)
     run_id = str(uuid.uuid4())
     scenario = "sdk_worker_acceptance" if worker_mode else "sdk_parent_child_tool"
+    if in_flight_transaction:
+        scenario = "sdk_in_flight_transaction"
     model_name = ollama_model or "scripted"
     db.create_run(dsn, run_id, scenario, worker_mode or model_name)
     ready = asyncio.Event()
@@ -67,7 +72,8 @@ async def run_sdk_experiment(
                 if worker is not None:
                     raise RuntimeError("The experiment accepts only one worker submission")
                 process = multiprocessing.get_context("spawn").Process(
-                    target=delegated_worker, args=(dsn, run_id, worker_mode),
+                    target=transaction_worker if in_flight_transaction else delegated_worker,
+                    args=(dsn, run_id, worker_mode),
                 )
                 process.start()
                 worker = process
@@ -155,10 +161,15 @@ async def run_sdk_experiment(
                         f"SDK run {run_id} ended before the child tool reached the barrier"
                     )
                 if worker is not None:
-                    while not db.event_exists(dsn, run_id, "worker_waiting"):
+                    worker_boundary = "insert_staged" if in_flight_transaction else "worker_waiting"
+                    while not db.event_exists(dsn, run_id, worker_boundary):
                         if not worker.is_alive():
                             raise RuntimeError(f"Worker exited before accepting the job: {worker.exitcode}")
                         await asyncio.sleep(0.02)
+                    if in_flight_transaction:
+                        if db.fetch_run(dsn, run_id)["effects"]:
+                            raise RuntimeError("The staged write was visible before releasing the gate")
+                        event("observer", "staged_effect_not_visible")
                 if cancel:
                     stop_committed_at = db.request_stop(dsn, run_id)
                     run.cancel(mode="immediate")

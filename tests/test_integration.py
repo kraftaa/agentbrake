@@ -80,3 +80,34 @@ def test_sdk_cancel_after_worker_accepts_job(
     assert kinds.index("tool_cancelled") < kinds.index("worker_released")
     assert kinds.index("worker_released") < kinds.index(worker_event)
     assert kinds.index(worker_event) < kinds.index("worker_finished")
+
+
+@pytest.mark.parametrize(
+    ("mode", "outcome", "terminal_event", "effect_count"),
+    [
+        ("detached", "violation", "effect_committed", 1),
+        ("cooperative", "pass", "effect_rolled_back", 0),
+    ],
+)
+def test_sdk_cancel_after_insert_before_commit(
+    mode: str, outcome: str, terminal_event: str, effect_count: int,
+) -> None:
+    pytest.importorskip("agents", reason="install the sdk extra to test real delegation")
+    from agentbrake.sdk_experiment import run_sdk_experiment
+
+    result = asyncio.run(run_sdk_experiment(
+        DSN, worker_mode=mode, in_flight_transaction=True, timeout=15,
+    ))
+
+    assert result["scenario"] == "sdk_in_flight_transaction"
+    assert result["outcome"] == outcome
+    assert result["post_stop_effects"] == len(result["effects"]) == effect_count
+    kinds = [event["kind"] for event in result["timeline"]]
+    assert kinds.index("insert_staged") < kinds.index("staged_effect_not_visible")
+    assert kinds.index("staged_effect_not_visible") < kinds.index("stop_requested")
+    assert kinds.index("sdk_cancel_called") < kinds.index("tool_cancelled")
+    assert kinds.index("tool_cancelled") < kinds.index("worker_released")
+    assert kinds.index("worker_released") < kinds.index(terminal_event)
+    assert kinds.index(terminal_event) < kinds.index("worker_finished")
+    for effect in result["effects"]:
+        assert result["stop_committed_at"] < effect["committed_at"]
