@@ -79,6 +79,23 @@ A run that never reaches the child tool
 exits with an experiment error. A write in a cancellation run violates the
 experiment's no-write contract.
 
+### Cancel after a separate worker accepts a job
+
+Use `--worker-mode` to have the SDK child tool start a separate process. AgentBrake
+waits for the worker to acknowledge the job, cancels the SDK parent, then opens
+the database gate for the worker. The `detached` reference worker continues
+independently, so one post-stop write and exit code 1 are expected. The
+`cooperative` worker checks the committed stop marker after the gate opens,
+suppresses the write, and exits successfully.
+
+```bash
+.venv/bin/agentbrake --json openai-agents --worker-mode detached
+.venv/bin/agentbrake --json openai-agents --worker-mode cooperative
+```
+
+Both commands support `--ollama-model qwen3:4b`. These cases measure work held
+before a write, with the stop marker committed before the worker is released.
+
 ## Contract under test
 
 The current contract is deliberately precise:

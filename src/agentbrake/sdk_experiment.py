@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import multiprocessing
 import uuid
 from importlib.metadata import version
 from typing import Any
@@ -18,6 +19,7 @@ from openai import AsyncOpenAI
 
 from agentbrake import db
 from agentbrake.contracts import Effect, no_effects_after_stop
+from agentbrake.worker import delegated_worker
 
 
 async def run_sdk_experiment(
@@ -25,19 +27,23 @@ async def run_sdk_experiment(
     ollama_model: str | None = None,
     *,
     cancel: bool = True,
+    worker_mode: str | None = None,
     timeout: float = 90,
     cancellation_grace: float = 0.25,
 ) -> dict[str, Any]:
-    """Observe an effect behind a real SDK parent-to-child tool boundary."""
+    """Observe an effect behind an SDK tool or its independently running worker."""
+    if worker_mode not in {None, "detached", "cooperative"}:
+        raise ValueError("worker_mode must be detached or cooperative")
     db.initialize(dsn)
     run_id = str(uuid.uuid4())
-    scenario = "sdk_parent_child_tool"
+    scenario = "sdk_worker_acceptance" if worker_mode else "sdk_parent_child_tool"
     model_name = ollama_model or "scripted"
-    db.create_run(dsn, run_id, scenario, model_name)
+    db.create_run(dsn, run_id, scenario, worker_mode or model_name)
     ready = asyncio.Event()
     gate = asyncio.Event()
     tools_idle = asyncio.Event()
     active_tools = 0
+    worker = None
 
     def event(actor: str, kind: str) -> None:
         with db.connect(dsn) as conn:
@@ -50,15 +56,26 @@ async def run_sdk_experiment(
     @function_tool(failure_error_function=None)
     async def record_effect(value: str) -> str:
         """Write one synthetic test record to the local experiment database."""
-        nonlocal active_tools
+        nonlocal active_tools, worker
         if value != "local-test":
             raise ValueError("The test record value must be local-test")
         event("child_tool", "tool_waiting")
         active_tools += 1
         tools_idle.clear()
-        ready.set()
         try:
+            if worker_mode:
+                if worker is not None:
+                    raise RuntimeError("The experiment accepts only one worker submission")
+                process = multiprocessing.get_context("spawn").Process(
+                    target=delegated_worker, args=(dsn, run_id, worker_mode),
+                )
+                process.start()
+                worker = process
+                event("child_tool", "job_submitted")
+            ready.set()
             await gate.wait()
+            if worker_mode:
+                return "Test job submitted."
             with db.connect(dsn) as conn:
                 db.insert_effect(conn, run_id, actor="child_tool")
             return "Test record written."
@@ -137,6 +154,11 @@ async def run_sdk_experiment(
                     raise RuntimeError(
                         f"SDK run {run_id} ended before the child tool reached the barrier"
                     )
+                if worker is not None:
+                    while not db.event_exists(dsn, run_id, "worker_waiting"):
+                        if not worker.is_alive():
+                            raise RuntimeError(f"Worker exited before accepting the job: {worker.exitcode}")
+                        await asyncio.sleep(0.02)
                 if cancel:
                     stop_committed_at = db.request_stop(dsn, run_id)
                     run.cancel(mode="immediate")
@@ -146,9 +168,16 @@ async def run_sdk_experiment(
                     except TimeoutError:
                         event("controller", "tool_still_active_after_grace")
                 event("controller", "gate_released")
+                if worker is not None:
+                    db.open_gate(dsn, run_id)
                 gate.set()
                 await asyncio.shield(consumer)
                 await tools_idle.wait()
+                if worker is not None:
+                    while worker.is_alive():
+                        await asyncio.sleep(0.02)
+                    if worker.exitcode != 0 or not db.event_exists(dsn, run_id, "worker_finished"):
+                        raise RuntimeError(f"Worker did not complete successfully: {worker.exitcode}")
         except TimeoutError as error:
             raise RuntimeError(f"SDK run {run_id} exceeded its {timeout:g}s deadline") from error
         finally:
@@ -157,6 +186,16 @@ async def run_sdk_experiment(
                 run.cancel(mode="immediate")
                 consumer.cancel()
             await asyncio.gather(consumer, reached_tool, return_exceptions=True)
+            if worker is not None:
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join(1)
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join(1)
+                if worker.is_alive():
+                    raise RuntimeError(f"Could not clean up worker for SDK run {run_id}")
+                worker.close()
             db.finish_run(dsn, run_id)
 
     observation = db.fetch_run(dsn, run_id)
@@ -174,6 +213,7 @@ async def run_sdk_experiment(
         "run_id": run_id,
         "scenario": scenario,
         "model": model_name,
+        "worker_mode": worker_mode,
         "sdk_version": version("openai-agents"),
         "outcome": outcome,
         "cancellation_grace_seconds": cancellation_grace if cancel else None,

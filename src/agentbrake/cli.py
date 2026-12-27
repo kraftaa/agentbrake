@@ -68,6 +68,10 @@ def build_parser() -> argparse.ArgumentParser:
     sdk = subparsers.add_parser("openai-agents", help="test cancellation through SDK agent delegation")
     sdk.add_argument("--ollama-model", help="local Ollama model tag (default: scripted control)")
     sdk.add_argument("--no-cancel", action="store_true", help="verify one write with cancellation disabled")
+    sdk.add_argument(
+        "--worker-mode", choices=("detached", "cooperative"),
+        help="wait for a separate worker to accept the job before cancelling",
+    )
     return parser
 
 
@@ -90,11 +94,14 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError("install the SDK extra with pip install -e '.[sdk]'") from error
             result = asyncio.run(run_sdk_experiment(
                 args.dsn, args.ollama_model, cancel=not args.no_cancel,
+                worker_mode=args.worker_mode,
             ))
             if args.json:
                 print(json.dumps(result, indent=2, default=str))
             else:
                 print(f"{result['outcome'].upper()} — {result['model']} / SDK {result['sdk_version']}")
+                if result["worker_mode"]:
+                    print(f"Worker mode: {result['worker_mode']}")
                 print(f"Database writes: {len(result['effects'])}")
                 print(f"Run ID: {result['run_id']}")
                 for event in result["timeline"]:
