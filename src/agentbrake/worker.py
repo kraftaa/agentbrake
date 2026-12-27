@@ -36,18 +36,28 @@ def delegated_worker(dsn: str, run_id: str, mode: str, poll_interval: float = 0.
         db.record_event(conn, run_id, "worker", "worker_finished")
 
 
-def transaction_worker(dsn: str, run_id: str, mode: str) -> None:
-    """Hold a staged INSERT open while a separate connection signals readiness."""
+def transaction_worker(
+    dsn: str, run_id: str, mode: str, *, stop_commit_race: bool = False,
+) -> None:
+    """Pause an open transaction before or after the worker's final stop check."""
     with db.connect(dsn) as control, db.connect(dsn) as writer:
         db.record_event(control, run_id, "worker", "worker_started", {"mode": mode})
         rolled_back = False
         with writer.transaction() as transaction:
             db.stage_effect(writer, run_id)
             db.record_event(control, run_id, "worker", "insert_staged")
+            if stop_commit_race:
+                if db.stop_was_requested(control, run_id):
+                    raise RuntimeError("Stop was already visible at the final check")
+                db.record_event(control, run_id, "worker", "final_stop_check_clear")
             while not db.gate_is_open(control, run_id):
                 time.sleep(0.02)
             db.record_event(control, run_id, "worker", "worker_released")
-            if mode == "cooperative" and db.stop_was_requested(control, run_id):
+            if (
+                mode == "cooperative"
+                and not stop_commit_race
+                and db.stop_was_requested(control, run_id)
+            ):
                 rolled_back = True
                 raise Rollback(transaction)
         db.record_event(

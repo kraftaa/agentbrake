@@ -113,6 +113,33 @@ def test_sdk_cancel_after_insert_before_commit(
         assert result["stop_committed_at"] < effect["committed_at"]
 
 
+def test_sdk_stop_after_workers_final_check_before_commit() -> None:
+    pytest.importorskip("agents", reason="install the sdk extra to test real delegation")
+    from agentbrake.sdk_experiment import run_sdk_experiment
+
+    result = asyncio.run(run_sdk_experiment(
+        DSN, worker_mode="cooperative", stop_commit_race=True, timeout=15,
+    ))
+
+    assert result["scenario"] == "sdk_stop_commit_race"
+    assert result["outcome"] == "violation"
+    assert result["post_stop_effects"] == len(result["effects"]) == 1
+    event_order = [event["kind"] for event in result["timeline"]]
+    required = (
+        "insert_staged",
+        "final_stop_check_clear",
+        "staged_effect_not_visible",
+        "stop_requested",
+        "sdk_cancel_called",
+        "tool_cancelled",
+        "worker_released",
+        "effect_committed",
+    )
+    positions = [event_order.index(kind) for kind in required]
+    assert positions == sorted(positions)
+    assert result["stop_committed_at"] < result["effects"][0]["committed_at"]
+
+
 @pytest.mark.parametrize(
     ("mode", "cancel", "outcome", "status", "effect_count"),
     [

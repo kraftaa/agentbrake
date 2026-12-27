@@ -128,6 +128,19 @@ The detached worker completes the retry and commits one post-stop write
 `cancelled`, and commits no effect (exit code 0). Add `--no-cancel` for a
 control that proves the cooperative worker can complete the retry.
 
+### Cancel between the final stop check and COMMIT
+
+```bash
+.venv/bin/agentbrake --json openai-agents --worker-mode cooperative --stop-commit-race
+```
+
+The worker stages its insert, checks for a stop, and pauses after seeing a
+clear result. AgentBrake verifies the row is still invisible, commits the
+stop marker, cancels the SDK parent, and releases the worker. The worker
+commits using the result of its earlier check. Expect one post-stop write
+and exit code 1. The `--in-flight-transaction` cooperative case pauses
+before the check and provides the rollback comparison.
+
 ## Contract under test
 
 The current contract is deliberately precise:

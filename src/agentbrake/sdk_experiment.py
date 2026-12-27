@@ -31,6 +31,7 @@ async def run_sdk_experiment(
     worker_mode: str | None = None,
     in_flight_transaction: bool = False,
     retry_on_restart: bool = False,
+    stop_commit_race: bool = False,
     timeout: float = 90,
     cancellation_grace: float = 0.25,
 ) -> dict[str, Any]:
@@ -41,8 +42,10 @@ async def run_sdk_experiment(
         raise ValueError("an in-flight transaction requires --worker-mode")
     if retry_on_restart and worker_mode is None:
         raise ValueError("a retry on restart requires --worker-mode")
-    if in_flight_transaction and retry_on_restart:
-        raise ValueError("choose either an in-flight transaction or a retry on restart")
+    if stop_commit_race and worker_mode != "cooperative":
+        raise ValueError("--stop-commit-race requires --worker-mode cooperative")
+    if sum((in_flight_transaction, retry_on_restart, stop_commit_race)) > 1:
+        raise ValueError("choose only one worker boundary")
     db.initialize(dsn)
     run_id = str(uuid.uuid4())
     scenario = "sdk_worker_acceptance" if worker_mode else "sdk_parent_child_tool"
@@ -50,6 +53,13 @@ async def run_sdk_experiment(
         scenario = "sdk_in_flight_transaction"
     if retry_on_restart:
         scenario = "sdk_retry_on_restart"
+    if stop_commit_race:
+        scenario = "sdk_stop_commit_race"
+    worker_boundary = "worker_waiting"
+    if stop_commit_race:
+        worker_boundary = "final_stop_check_clear"
+    elif in_flight_transaction:
+        worker_boundary = "insert_staged"
     model_name = ollama_model or "scripted"
     db.create_run(dsn, run_id, scenario, worker_mode or model_name)
     ready = asyncio.Event()
@@ -88,9 +98,14 @@ async def run_sdk_experiment(
                     raise RuntimeError("The experiment accepts only one worker submission")
                 if retry_on_restart:
                     process = process_context.Process(target=schedule_retry, args=(dsn, run_id))
+                elif in_flight_transaction or stop_commit_race:
+                    process = process_context.Process(
+                        target=transaction_worker, args=(dsn, run_id, worker_mode),
+                        kwargs={"stop_commit_race": stop_commit_race},
+                    )
                 else:
                     process = process_context.Process(
-                        target=transaction_worker if in_flight_transaction else delegated_worker,
+                        target=delegated_worker,
                         args=(dsn, run_id, worker_mode),
                     )
                 process.start()
@@ -188,12 +203,11 @@ async def run_sdk_experiment(
                     worker.close()
                     worker = None
                 elif worker is not None:
-                    worker_boundary = "insert_staged" if in_flight_transaction else "worker_waiting"
                     while not db.event_exists(dsn, run_id, worker_boundary):
                         if not worker.is_alive():
                             raise RuntimeError(f"Worker exited before accepting the job: {worker.exitcode}")
                         await asyncio.sleep(0.02)
-                    if in_flight_transaction:
+                    if in_flight_transaction or stop_commit_race:
                         if db.fetch_run(dsn, run_id)["effects"]:
                             raise RuntimeError("The staged write was visible before releasing the gate")
                         event("observer", "staged_effect_not_visible")

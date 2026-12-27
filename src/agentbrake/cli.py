@@ -81,6 +81,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--retry-on-restart", action="store_true",
         help="with --worker-mode, cancel with a pending retry and restart the worker",
     )
+    worker_boundary.add_argument(
+        "--stop-commit-race", action="store_true",
+        help="with cooperative worker mode, cancel between the final stop check and COMMIT",
+    )
     return parser
 
 
@@ -106,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
                 worker_mode=args.worker_mode,
                 in_flight_transaction=args.in_flight_transaction,
                 retry_on_restart=args.retry_on_restart,
+                stop_commit_race=args.stop_commit_race,
             ))
             if args.json:
                 print(json.dumps(result, indent=2, default=str))
