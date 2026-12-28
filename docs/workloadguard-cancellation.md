@@ -50,5 +50,13 @@ exit code is 1. To run just the cancellation scenario:
 .venv/bin/agentbrake --json external --hooks examples/workloadguard/hooks.py --timeout 25
 ```
 
-The example is a separate local application check. The AgentBrake suite in
-CI runs the external-hook regression tests.
+## Continuous integration
+
+The `workloadguard-probe` job builds a pinned revision of WorkloadGuard
+v0.5.0 and runs `run_probe.py --verify` on disposable PostgreSQL. The
+verification requires both tasks to be admitted and committed in the control.
+After SIGINT, it requires an empty ledger at acknowledgment, an
+`interrupted` report, and exactly one admitted task, committed effect, and
+checkpoint, all for `held`. AgentBrake must return its strict-contract
+violation. The verification command returns zero when all those assertions
+hold.

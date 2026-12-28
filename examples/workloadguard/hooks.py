@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import signal
 import sys
 import uuid
@@ -15,6 +16,8 @@ from psycopg import sql
 
 
 ROOT = Path(__file__).resolve().parent
+ANSI_ESCAPE = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
+TASK_ADMISSION = re.compile(rb"\badmitted task\s+task=([a-z_]+)\b")
 
 
 @dataclass
@@ -26,6 +29,7 @@ class Job:
     acknowledged: asyncio.Event = field(default_factory=asyncio.Event)
     reader: asyncio.Task | None = None
     checkpoint_ids: list[str] = field(default_factory=list)
+    admitted_tasks: list[str] = field(default_factory=list)
 
 
 jobs: dict[str, Job] = {}
@@ -33,6 +37,10 @@ jobs: dict[str, Job] = {}
 
 async def _read_logs(job: Job) -> None:
     async for raw in job.process.stdout:
+        raw = ANSI_ESCAPE.sub(b"", raw)
+        admitted = TASK_ADMISSION.search(raw)
+        if admitted:
+            job.admitted_tasks.append(admitted[1].decode())
         if b"shutdown requested; waiting for active transactions" in raw:
             job.acknowledged.set()
 
@@ -100,7 +108,10 @@ async def cancel(run_id: str) -> None:
         async with asyncio.timeout(5):
             await job.acknowledged.wait()
         at_ack = await observe(run_id)
-        print(json.dumps({"effects_at_shutdown_ack": at_ack["effect_ids"]}), file=sys.stderr)
+        print(json.dumps({
+            "probe_event": "shutdown_ack",
+            "effects_at_shutdown_ack": at_ack["effect_ids"],
+        }), file=sys.stderr)
         if at_ack["effect_ids"]:
             raise RuntimeError("Effect visible before releasing the fixture lock")
     except BaseException:
@@ -129,12 +140,16 @@ async def observe(run_id: str) -> dict:
             job.checkpoint_ids = [row[0] for row in checkpoint_rows]
     snapshot = {"terminal": terminal, "effect_ids": [row[0] for row in rows]}
     if terminal:
+        if job.reader is not None:
+            await job.reader
         report = next(Path(job.reports.name).glob("*/report.json"))
         print(json.dumps({
+            "probe_event": "terminal",
             "app_exit": job.process.returncode,
             "app_report_status": json.loads(report.read_text(encoding="utf-8"))["status"],
             "shutdown_acknowledged": job.acknowledged.is_set(),
             "committed_checkpoints": job.checkpoint_ids,
+            "admitted_tasks": job.admitted_tasks,
             "destination": snapshot,
         }), file=sys.stderr)
     return snapshot
