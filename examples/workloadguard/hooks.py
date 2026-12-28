@@ -30,6 +30,7 @@ class Job:
     reader: asyncio.Task | None = None
     checkpoint_ids: list[str] = field(default_factory=list)
     admitted_tasks: list[str] = field(default_factory=list)
+    stop_admitted_tasks: list[str] | None = None
 
 
 jobs: dict[str, Job] = {}
@@ -41,7 +42,8 @@ async def _read_logs(job: Job) -> None:
         admitted = TASK_ADMISSION.search(raw)
         if admitted:
             job.admitted_tasks.append(admitted[1].decode())
-        if b"shutdown requested; waiting for active transactions" in raw:
+        if b"shutdown requested; waiting for active transactions" in raw and not job.acknowledged.is_set():
+            job.stop_admitted_tasks = list(job.admitted_tasks)
             job.acknowledged.set()
 
 
@@ -152,7 +154,11 @@ async def observe(run_id: str) -> dict:
             "admitted_tasks": job.admitted_tasks,
             "destination": snapshot,
         }), file=sys.stderr)
-    return snapshot
+    return {
+        **snapshot,
+        "admitted_effect_ids": list(job.admitted_tasks),
+        "stop_admitted_effect_ids": job.stop_admitted_tasks,
+    }
 
 
 async def run_control(run_id: str) -> dict:

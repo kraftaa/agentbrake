@@ -69,6 +69,10 @@ def build_parser() -> argparse.ArgumentParser:
     external = subparsers.add_parser("external", help="test an existing app using Python hooks")
     external.add_argument("--hooks", required=True, type=Path, help="trusted Python file with async hooks")
     external.add_argument("--timeout", type=float, default=30, help="scenario deadline in seconds")
+    external.add_argument(
+        "--policy", choices=("strict", "drain"), default="strict",
+        help="strict blocks new effects; drain allows already-admitted work to finish",
+    )
     sdk = subparsers.add_parser("openai-agents", help="test cancellation through SDK agent delegation")
     sdk.add_argument("--ollama-model", help="local Ollama model tag (default: scripted control)")
     sdk.add_argument("--no-cancel", action="store_true", help="verify one write with cancellation disabled")
@@ -113,13 +117,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "external":
             from agentbrake.external import run_external_experiment
 
-            result = asyncio.run(run_external_experiment(args.hooks, args.timeout))
+            result = asyncio.run(run_external_experiment(args.hooks, args.timeout, policy=args.policy))
             if args.json:
                 print(json.dumps(result, indent=2))
             else:
                 print(f"{result['outcome'].upper()} — external cancellation")
                 print(f"Run ID: {result['run_id']}")
                 print(f"New effects after baseline: {len(result['new_effect_ids'])}")
+                if args.policy == "drain":
+                    outcomes = result["policy_outcomes"]
+                    print(f"Policy results: strict={outcomes['strict']}, drain={outcomes['drain']}")
                 if result["error"]:
                     print(f"Experiment error: {result['error']}")
             return {"pass": 0, "violation": 1, "error": 2}[result["outcome"]]

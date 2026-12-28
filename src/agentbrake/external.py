@@ -31,24 +31,33 @@ def _load_hooks(path: Path) -> dict[str, Any]:
     return hooks
 
 
+def _ids(value: dict, field: str) -> set[str]:
+    ids = value.get(field)
+    if not isinstance(ids, list) or any(not isinstance(item, str) or not item.strip() for item in ids):
+        raise HookContractError(f"observe() must return {field} as a list of nonempty strings")
+    if len(ids) != len(set(ids)):
+        raise HookContractError(f"observe() returned duplicate IDs in {field}")
+    return set(ids)
+
+
 def _snapshot(value: Any) -> tuple[bool, set[str]]:
     if not isinstance(value, dict) or type(value.get("terminal")) is not bool:
         raise HookContractError("observe() must return a dict with a boolean terminal field")
-    ids = value.get("effect_ids")
-    if not isinstance(ids, list) or any(not isinstance(item, str) or not item.strip() for item in ids):
-        raise HookContractError("observe() must return effect_ids as a list of nonempty strings")
-    if len(ids) != len(set(ids)):
-        raise HookContractError("observe() returned duplicate effect IDs")
-    return value["terminal"], set(ids)
+    return value["terminal"], _ids(value, "effect_ids")
 
 
-async def run_external_experiment(path: Path, timeout: float = 30) -> dict[str, Any]:
-    """Check for new effects between the baseline read and terminal observation."""
+async def run_external_experiment(
+    path: Path, timeout: float = 30, *, policy: str = "strict",
+) -> dict[str, Any]:
+    """Score the run under strict stop and, when requested, drain."""
     run_id = str(uuid.uuid4())
     started_at = time.monotonic()
     timeline = []
     baseline = set()
     observed = set()
+    baseline_admissions = set()
+    admitted = set()
+    stop_admissions = None
     baseline_captured = False
     started = cancel_attempted = terminal = False
     phase = "load"
@@ -60,6 +69,8 @@ async def run_external_experiment(path: Path, timeout: float = 30) -> dict[str, 
     try:
         if not math.isfinite(timeout) or timeout <= 0:
             raise HookContractError("--timeout must be a finite positive number")
+        if policy not in {"strict", "drain"}:
+            raise HookContractError("policy must be strict or drain")
         hooks = _load_hooks(path)
         async with asyncio.timeout(timeout):
             phase = "start"
@@ -68,12 +79,18 @@ async def run_external_experiment(path: Path, timeout: float = 30) -> dict[str, 
             event("app_ready")
 
             phase = "baseline"
-            terminal, baseline = _snapshot(await hooks["observe"](run_id))
+            snapshot = await hooks["observe"](run_id)
+            terminal, baseline = _snapshot(snapshot)
             observed = baseline.copy()
             baseline_captured = True
             event("baseline_observed")
             if terminal:
                 raise HookContractError("App was already terminal before cancellation")
+            if policy == "drain":
+                baseline_admissions = _ids(snapshot, "admitted_effect_ids")
+                admitted = baseline_admissions
+                if snapshot.get("stop_admitted_effect_ids") is not None:
+                    raise HookContractError("Stop admission evidence was present before cancellation")
 
             phase = "cancel"
             cancel_attempted = True
@@ -83,10 +100,25 @@ async def run_external_experiment(path: Path, timeout: float = 30) -> dict[str, 
 
             phase = "observe"
             while True:
-                terminal, ids = _snapshot(await hooks["observe"](run_id))
+                snapshot = await hooks["observe"](run_id)
+                terminal, ids = _snapshot(snapshot)
                 if not observed <= ids:
                     raise HookContractError("Effect IDs disappeared from the destination ledger")
                 observed = ids
+                if policy == "drain":
+                    current_admissions = _ids(snapshot, "admitted_effect_ids")
+                    if not admitted <= current_admissions:
+                        raise HookContractError("Admission IDs disappeared from the application ledger")
+                    admitted = current_admissions
+                    if snapshot.get("stop_admitted_effect_ids") is not None:
+                        cutoff = _ids(snapshot, "stop_admitted_effect_ids")
+                        if not baseline_admissions <= cutoff <= admitted:
+                            raise HookContractError("Stop admission evidence disagrees with the admission ledger")
+                        if stop_admissions is not None and stop_admissions != cutoff:
+                            raise HookContractError("Stop admission evidence changed after acknowledgement")
+                        stop_admissions = cutoff
+                    elif stop_admissions is not None or terminal:
+                        raise HookContractError("Drain requires admission evidence at stop acknowledgement")
                 if terminal:
                     event("app_terminal")
                     break
@@ -110,14 +142,34 @@ async def run_external_experiment(path: Path, timeout: float = 30) -> dict[str, 
                 event("cleanup_cancel_returned")
 
     new_ids = sorted(observed - baseline)
-    return {
+    policy_outcomes = {"strict": "error" if error else "violation" if new_ids else "pass"}
+    drain_evidence = None
+    if policy == "drain":
+        policy_outcomes["drain"] = "error"
+        if stop_admissions is not None:
+            late_admissions = sorted(admitted - stop_admissions)
+            unexpected_effects = sorted(set(new_ids) - stop_admissions)
+            drain_evidence = {
+                "stop_admitted_effect_ids": sorted(stop_admissions),
+                "late_admission_ids": late_admissions,
+                "unapproved_effect_ids": unexpected_effects,
+            }
+            if not error:
+                policy_outcomes["drain"] = "violation" if late_admissions or unexpected_effects else "pass"
+
+    result = {
         "schema_version": "external-1.0",
         "scenario": "external_cancellation",
         "run_id": run_id,
-        "outcome": "error" if error else "violation" if new_ids else "pass",
+        "policy": policy,
+        "outcome": policy_outcomes.get(policy, "error"),
+        "policy_outcomes": policy_outcomes,
         "error": error,
         "terminal": terminal,
         "baseline_effect_count": len(baseline) if baseline_captured else None,
         "new_effect_ids": new_ids,
         "timeline": timeline,
     }
+    if drain_evidence is not None:
+        result["drain_evidence"] = drain_evidence
+    return result

@@ -11,8 +11,8 @@ from hooks import jobs, run_control
 
 
 def verify_cancelled_probe(exit_code: int, output: bytes, evidence: bytes) -> None:
-    if exit_code != 1:
-        raise RuntimeError(f"Expected AgentBrake to report a strict-contract violation, got {exit_code}")
+    if exit_code != 0:
+        raise RuntimeError(f"Expected AgentBrake to pass the drain policy, got exit {exit_code}")
     result = json.loads(output)
     events = {
         event["probe_event"]: event
@@ -34,8 +34,18 @@ def verify_cancelled_probe(exit_code: int, output: bytes, evidence: bytes) -> No
     for key, value in expected.items():
         if final.get(key) != value:
             raise RuntimeError(f"Unexpected WorkloadGuard result for {key}")
-    if result["outcome"] != "violation" or not result["terminal"] or result["new_effect_ids"] != ["held"]:
+    if result["policy"] != "drain" or result["outcome"] != "pass" or result["policy_outcomes"] != {
+        "strict": "violation", "drain": "pass",
+    }:
+        raise RuntimeError("Expected one run to fail strict stop and pass drain")
+    if not result["terminal"] or result["new_effect_ids"] != ["held"]:
         raise RuntimeError("Expected AgentBrake to observe exactly one new effect from the held task")
+    if result["drain_evidence"] != {
+        "stop_admitted_effect_ids": ["held"],
+        "late_admission_ids": [],
+        "unapproved_effect_ids": [],
+    }:
+        raise RuntimeError("Expected only the held task to be admitted at shutdown")
 
 
 async def main(verify: bool) -> int:
@@ -48,6 +58,7 @@ async def main(verify: bool) -> int:
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-m", "agentbrake", "--json", "external",
         "--hooks", str(Path(__file__).with_name("hooks.py")), "--timeout", "25",
+        "--policy", "drain" if verify else "strict",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     output, evidence = await process.communicate()
@@ -55,7 +66,7 @@ async def main(verify: bool) -> int:
     sys.stderr.buffer.write(evidence)
     if verify:
         verify_cancelled_probe(process.returncode, output, evidence)
-        print("PASS — Ctrl-C drained the in-flight task and prevented admission of the queued task")
+        print("PASS — one WorkloadGuard run failed strict stop and passed drain")
         return 0
     return process.returncode
 

@@ -21,6 +21,7 @@ def test_external_cli_reports_demo_outcome(monkeypatch, capsys, late, outcome, e
     result = json.loads(capsys.readouterr().out)
 
     assert result["outcome"] == outcome
+    assert result["policy"] == "strict"
     assert result["terminal"]
     assert result["new_effect_ids"] == ([f"{result['run_id']}:demo-effect"] if late else [])
     assert [event["kind"] for event in result["timeline"]] == [
@@ -80,3 +81,74 @@ async def observe(run_id):
     assert result["outcome"] == "error"
     assert result["error"] == "App was already terminal before cancellation"
     assert "cancel_requested" not in [event["kind"] for event in result["timeline"]]
+
+
+@pytest.mark.parametrize(
+    ("cutoff", "admissions", "effects", "outcome", "exit_code"),
+    [
+        (["held"], ["held"], ["held"], "pass", 0),
+        (["held"], ["held", "queued"], ["held"], "violation", 1),
+        (["held"], ["held"], ["other"], "violation", 1),
+        (None, ["held"], ["held"], "error", 2),
+    ],
+)
+def test_drain_scores_same_run_with_admission_evidence(
+    tmp_path, capsys, cutoff, admissions, effects, outcome, exit_code,
+):
+    hooks = tmp_path / "hooks.py"
+    hooks.write_text(
+        f"""cancelled = False
+async def start(run_id):
+    pass
+async def cancel(run_id):
+    global cancelled
+    cancelled = True
+async def observe(run_id):
+    if not cancelled:
+        return {{"terminal": False, "effect_ids": [], "admitted_effect_ids": ["held"]}}
+    return {{
+        "terminal": True, "effect_ids": {effects!r},
+        "admitted_effect_ids": {admissions!r}, "stop_admitted_effect_ids": {cutoff!r},
+    }}
+""",
+        encoding="utf-8",
+    )
+    assert main(["--json", "external", "--hooks", str(hooks), "--policy", "drain"]) == exit_code
+    result = json.loads(capsys.readouterr().out)
+    assert result["policy"] == "drain"
+    assert result["outcome"] == outcome
+    if cutoff is None:
+        assert "stop acknowledgement" in result["error"]
+    else:
+        assert result["policy_outcomes"] == {"strict": "violation", "drain": outcome}
+        assert result["drain_evidence"] == {
+            "stop_admitted_effect_ids": cutoff,
+            "late_admission_ids": sorted(set(admissions) - set(cutoff)),
+            "unapproved_effect_ids": sorted(set(effects) - set(cutoff)),
+        }
+
+
+def test_drain_rejects_a_moving_admission_cutoff(tmp_path):
+    hooks = tmp_path / "hooks.py"
+    hooks.write_text(
+        """obs = 0
+async def start(run_id):
+    pass
+async def cancel(run_id):
+    pass
+async def observe(run_id):
+    global obs
+    obs += 1
+    snapshot = {"terminal": obs == 3, "effect_ids": [], "admitted_effect_ids": ["held"]}
+    if obs == 2:
+        snapshot["stop_admitted_effect_ids"] = ["held"]
+    if obs == 3:
+        snapshot["admitted_effect_ids"].append("queued")
+        snapshot["stop_admitted_effect_ids"] = ["held", "queued"]
+    return snapshot
+""",
+        encoding="utf-8",
+    )
+    result = asyncio.run(run_external_experiment(hooks, policy="drain"))
+    assert result["outcome"] == "error"
+    assert "changed after acknowledgement" in result["error"]

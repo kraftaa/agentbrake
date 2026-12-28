@@ -207,12 +207,28 @@ when you need exact ordering. Keep the ledger append-only, including for
 effects that are later reversed, and return only opaque test IDs because the
 JSON report includes them.
 
-Exit codes are 0 for a terminal run with no new effects, 1 for a terminal run
-with new effects, and 2 for an inconclusive experiment, such as a timeout,
-hook failure, or disappearing ledger entries. Use `--timeout` to change the
-30-second scenario deadline. Hooks should use nonblocking I/O, send their
-own logs to stderr when using JSON, and clean up partial launches if
-`start` fails.
+Strict stop is the default. To test an app that lets already-admitted work
+finish, add `--policy drain`. The observer must also return two fields:
+
+- `admitted_effect_ids` is the cumulative list of effect IDs granted at
+  admission. Keep it append-only and give each new attempt or retry a distinct
+  ID, even if it never commits an effect.
+- `stop_admitted_effect_ids` is the frozen set of those IDs at the moment the
+  app acknowledges the stop. Return it as a list. Omit it or return `null`
+  until the acknowledgement, then keep it unchanged. Capture the cutoff at
+  acknowledgement rather than deriving it from a later poll.
+
+Drain allows an already-admitted effect to complete. It fails if a new
+admission appears after acknowledgement, even without a committed effect, or if
+a new effect lacks an admission at the cutoff. In drain mode, JSON includes
+both verdicts under `policy_outcomes`, based on the same run. See the
+[WorkloadGuard example](docs/workloadguard-cancellation.md#continuous-integration).
+
+Exit codes are 0 for a pass under the selected policy, 1 for a violation, and
+2 for an inconclusive experiment, such as a timeout, hook failure, or missing
+drain evidence. Use `--timeout` to change the 30-second scenario deadline.
+Hooks should use nonblocking I/O, send their own logs to stderr when using
+JSON, and clean up partial launches if `start` fails.
 
 ## Contract under test
 

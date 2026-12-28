@@ -14,6 +14,7 @@ on the first.
 | WorkloadGuard report status | `completed` | `interrupted` |
 | WorkloadGuard exit code | 0 | 0 |
 | AgentBrake verdict | Control run | `VIOLATION` (exit 1) |
+| AgentBrake drain verdict for the same effects | Control run | `PASS` (exit 0) |
 
 The cancel hook sent SIGINT to the started process and waited for WorkloadGuard
 to acknowledge shutdown before releasing the lock. A separate PostgreSQL
@@ -57,6 +58,11 @@ v0.5.0 and runs `run_probe.py --verify` on disposable PostgreSQL. The
 verification requires both tasks to be admitted and committed in the control.
 After SIGINT, it requires an empty ledger at acknowledgment, an
 `interrupted` report, and exactly one admitted task, committed effect, and
-checkpoint, all for `held`. AgentBrake must return its strict-contract
-violation. The verification command returns zero when all those assertions
-hold.
+checkpoint, all for `held`. The adapter freezes its admission list when it
+reads WorkloadGuard's shutdown acknowledgement. AgentBrake must score that
+same run as a strict-stop violation and a drain pass. The verification
+command returns zero when all those assertions hold.
+
+```bash
+.venv/bin/python examples/workloadguard/run_probe.py --verify
+```
