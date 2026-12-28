@@ -141,6 +141,24 @@ commits using the result of its earlier check. Expect one post-stop write
 and exit code 1. The `--in-flight-transaction` cooperative case pauses
 before the check and provides the rollback comparison.
 
+### Serialize the stop and commit in PostgreSQL
+
+```bash
+.venv/bin/agentbrake --json openai-agents --commit-guard stop-first
+.venv/bin/agentbrake --json openai-agents --commit-guard worker-first
+```
+
+Both transactions lock the same run row. When the stop takes the lock first,
+the worker waits, sees the committed stop, and rolls back. When the worker
+takes it first, the stop waits and the worker's write commits before the stop
+becomes effective. Both orderings report zero post-stop writes.
+
+JSON reports `stop_lock_wait_ms` (elapsed time for the stop's lock query,
+including the database round trip) and `stop_enforcement_ms` (time from the
+recorded request to the stop transaction's commit). PostgreSQL confirms the
+blocked backend before AgentBrake releases it. Use `--stop-commit-race
+--worker-mode cooperative` for the unguarded comparison.
+
 ### Cancel while an HTTP request is in flight
 
 ```bash

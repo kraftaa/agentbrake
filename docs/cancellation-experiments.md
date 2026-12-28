@@ -1,6 +1,6 @@
 # Cancellation across agent, worker, transaction, and restart boundaries
 
-AgentBrake ran six cancellation experiments with OpenAI Agents SDK 0.29.0.
+AgentBrake ran seven cancellation experiments with OpenAI Agents SDK 0.29.0.
 The SDK managed parent and child agent execution. AgentBrake issued immediate
 cancellation at a known pause point, then checked the destination's ledger.
 
@@ -11,6 +11,7 @@ cancellation at a known pause point, then checked the destination's ledger.
 | Separate worker executed an `INSERT` with its transaction still open | The detached worker committed. The cooperative worker checked the stop marker and rolled back. | 1 detached, 0 cooperative |
 | First worker exited with a durable retry pending | A fresh detached worker replayed the retry. A fresh cooperative worker checked the stop marker and marked the retry cancelled. | 1 detached, 0 cooperative |
 | Cooperative worker passed its final stop check with the transaction still open | The worker used the earlier result and committed after the stop. | 1 |
+| Stop and worker commit take the same PostgreSQL row lock | Stop-first rolls back the write. Worker-first commits the write before the stop takes effect. | 0 stop-first, 1 pre-stop worker-first |
 | The HTTP service accepted a request and had yet to complete it | The mock service completed the request after client cancellation. An explicit service-side cancellation suppressed completion in the cooperative case. | 1 detached, 0 cooperative |
 
 The child-tool baseline committed one row with cancellation disabled. The
@@ -43,6 +44,20 @@ This is one forced ordering. It demonstrates the gap between a standalone
 stop check and a later commit. The experiment does not estimate how often
 that ordering occurs in production.
 
+### Serialize the stop check and the commit
+
+The commit guard holds a per-run row lock from the worker's final stop check
+through its transaction end. The stop operation needs the same lock to record
+the stop. The tests use `pg_blocking_pids` to verify that the losing
+transaction is actually blocked before releasing the winner.
+
+If the stop wins, the worker rolls back its staged write. If the worker
+wins, its write can commit after the stop was requested and before the stop
+commits. The guard enforces the boundary at the stop transaction's commit.
+The report measures the stop's lock-acquisition time and total enforcement
+delay. The test deliberately holds the lock, so these measurements describe
+the experiment rather than production latency.
+
 ## Retry after restart
 
 The first attempt simulates a transient failure and exits after persisting a
@@ -59,7 +74,7 @@ race with the stop for separate experiments.
 ## Reproduce
 
 Use the [local PostgreSQL setup and commands](../README.md#test-a-real-agent-runtime).
-The scripted integration tests cover all six boundaries in GitHub Actions
+The scripted integration tests cover all seven boundaries in GitHub Actions
 with PostgreSQL commit tracking enabled. The HTTP fixture uses an in-memory
 ledger served by a separate loopback HTTP server. Its result covers requests
 that the service already accepted, with completion deliberately held until

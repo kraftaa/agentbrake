@@ -7,6 +7,15 @@ from typing import Any
 import psycopg
 from psycopg.rows import dict_row
 
+SET_STOP = """
+UPDATE ab_runs
+SET stop_requested_at = COALESCE(%s::timestamptz, clock_timestamp()),
+    stop_xid = pg_current_xact_id()::text
+WHERE run_id = %s AND stop_requested_at IS NULL
+RETURNING stop_xid
+"""
+COMMIT_TIMESTAMP = "SELECT pg_xact_commit_timestamp(%s::xid) AS committed_at"
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ab_runs (
     run_id text PRIMARY KEY,
@@ -94,22 +103,13 @@ def record_event(
 def request_stop(dsn: str, run_id: str) -> datetime:
     with connect(dsn) as conn:
         with conn.transaction():
-            row = conn.execute(
-                """
-                UPDATE ab_runs
-                SET stop_requested_at = clock_timestamp(),
-                    stop_xid = pg_current_xact_id()::text
-                WHERE run_id = %s AND stop_requested_at IS NULL
-                RETURNING stop_xid
-                """,
-                (run_id,),
-            ).fetchone()
+            row = conn.execute(SET_STOP, (None, run_id)).fetchone()
             if row is None:
                 raise RuntimeError(f"run {run_id} was already stopped or does not exist")
             record_event(conn, run_id, "controller", "stop_requested")
 
         committed = conn.execute(
-            "SELECT pg_xact_commit_timestamp(%s::xid) AS committed_at",
+            COMMIT_TIMESTAMP,
             (row["stop_xid"],),
         ).fetchone()
         if committed["committed_at"] is None:

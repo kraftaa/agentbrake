@@ -177,6 +177,43 @@ def test_pending_retry_after_worker_restart(
 
 
 @pytest.mark.parametrize(
+    ("order", "blocked_event", "effect_count"),
+    [
+        ("stop-first", "guard_worker_blocked", 0),
+        ("worker-first", "guard_stop_blocked", 1),
+    ],
+)
+def test_commit_guard_serializes_real_lock_contention(
+    order: str, blocked_event: str, effect_count: int,
+) -> None:
+    pytest.importorskip("agents", reason="install the sdk extra to test real delegation")
+    from agentbrake.sdk_experiment import run_sdk_experiment
+
+    result = asyncio.run(run_sdk_experiment(DSN, commit_guard=order, timeout=15))
+
+    assert result["outcome"] == "pass"
+    assert result["post_stop_effects"] == 0
+    assert len(result["effects"]) == effect_count
+    assert 0 < result["stop_lock_wait_ms"] <= result["stop_enforcement_ms"]
+    kinds = [event["kind"] for event in result["timeline"]]
+    assert kinds.index("stop_requested") < kinds.index(blocked_event)
+    assert kinds.index(blocked_event) < kinds.index("guard_stop_committed")
+    if order == "worker-first":
+        assert kinds.index("guard_worker_locked") < kinds.index("stop_requested")
+        assert (
+            result["stop_requested_at"]
+            < result["effects"][0]["committed_at"]
+            < result["stop_committed_at"]
+        )
+    else:
+        assert "effect_suppressed" in kinds
+        stop_seen = next(
+            event["observed_at"] for event in result["timeline"] if event["kind"] == "guard_stop_seen"
+        )
+        assert result["stop_committed_at"] <= stop_seen
+
+
+@pytest.mark.parametrize(
     ("mode", "cancel", "outcome", "ledger", "effect_count"),
     [
         ("detached", True, "violation", ["accepted", "released", "completed"], 1),

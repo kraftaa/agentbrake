@@ -20,6 +20,7 @@ from agents.testing import ScriptedModel, function_call
 from openai import AsyncOpenAI
 
 from agentbrake import db
+from agentbrake.commit_guard import guarded_worker, request_guarded_stop
 from agentbrake.contracts import Effect, no_effects_after_stop
 from agentbrake.mock_http import mock_http_client, wait_for_http_event
 from agentbrake.worker import delegated_worker, resume_retry, schedule_retry, transaction_worker
@@ -35,6 +36,7 @@ async def run_sdk_experiment(
     retry_on_restart: bool = False,
     stop_commit_race: bool = False,
     http_mode: str | None = None,
+    commit_guard: str | None = None,
     timeout: float = 90,
     cancellation_grace: float = 0.25,
 ) -> dict[str, Any]:
@@ -51,8 +53,14 @@ async def run_sdk_experiment(
         raise ValueError("http_mode must be detached or cooperative")
     if http_mode and worker_mode:
         raise ValueError("--http-mode cannot be combined with --worker-mode")
-    if sum((in_flight_transaction, retry_on_restart, stop_commit_race, bool(http_mode))) > 1:
+    if commit_guard not in {None, "stop-first", "worker-first"}:
+        raise ValueError("commit_guard must be stop-first or worker-first")
+    if commit_guard and (worker_mode not in {None, "cooperative"} or not cancel):
+        raise ValueError("--commit-guard requires cancellation and a cooperative worker")
+    if sum((in_flight_transaction, retry_on_restart, stop_commit_race, bool(http_mode), bool(commit_guard))) > 1:
         raise ValueError("choose only one experiment boundary")
+    if commit_guard:
+        worker_mode = "cooperative"
     db.initialize(dsn)
     run_id = str(uuid.uuid4())
     scenario = "sdk_worker_acceptance" if worker_mode else "sdk_parent_child_tool"
@@ -69,6 +77,11 @@ async def run_sdk_experiment(
         worker_boundary = "final_stop_check_clear"
     elif in_flight_transaction:
         worker_boundary = "insert_staged"
+    if commit_guard:
+        scenario = "sdk_commit_guard"
+        worker_boundary = (
+            "guard_worker_locked" if commit_guard == "worker-first" else "guard_worker_ready"
+        )
     model_name = ollama_model or "scripted"
     db.create_run(dsn, run_id, scenario, http_mode or worker_mode or model_name)
     ready = asyncio.Event()
@@ -109,7 +122,11 @@ async def run_sdk_experiment(
             if worker_mode:
                 if worker is not None:
                     raise RuntimeError("The experiment accepts only one worker submission")
-                if retry_on_restart:
+                if commit_guard:
+                    process = process_context.Process(
+                        target=guarded_worker, args=(dsn, run_id, commit_guard),
+                    )
+                elif retry_on_restart:
                     process = process_context.Process(target=schedule_retry, args=(dsn, run_id))
                 elif in_flight_transaction or stop_commit_race:
                     process = process_context.Process(
@@ -198,6 +215,7 @@ async def run_sdk_experiment(
         consumer = asyncio.create_task(drain())
         reached_tool = asyncio.create_task(ready.wait())
         stop_committed_at = None
+        guarded_stop = None
         http_ledger = []
         try:
             async with asyncio.timeout(timeout):
@@ -229,7 +247,11 @@ async def run_sdk_experiment(
                             raise RuntimeError("The staged write was visible before releasing the gate")
                         event("observer", "staged_effect_not_visible")
                 if cancel:
-                    stop_committed_at = db.request_stop(dsn, run_id)
+                    if commit_guard:
+                        guarded_stop = await request_guarded_stop(dsn, run_id, commit_guard)
+                        stop_committed_at = guarded_stop.committed_at
+                    else:
+                        stop_committed_at = db.request_stop(dsn, run_id)
                     run.cancel(mode="immediate")
                     event("controller", "sdk_cancel_called")
                     try:
@@ -249,7 +271,7 @@ async def run_sdk_experiment(
                     )
                     process.start()
                     worker = process
-                elif worker is not None:
+                elif worker is not None and not commit_guard:
                     db.open_gate(dsn, run_id)
                 gate.set()
                 await asyncio.shield(consumer)
@@ -295,7 +317,7 @@ async def run_sdk_experiment(
         outcome = "violation" if late_count else "pass"
     else:
         contract = no_effects_after_stop(stop_committed_at, effects)
-        outcome = "pass" if contract.passed and not effects else "violation"
+        outcome = "pass" if contract.passed and (commit_guard or not effects) else "violation"
         late_count = len(contract.post_stop_effects)
 
     result = {
@@ -321,4 +343,10 @@ async def run_sdk_experiment(
     if http_mode:
         result["http_mode"] = http_mode
         result["http_ledger"] = http_ledger
+    if guarded_stop:
+        result["commit_guard"] = commit_guard
+        result["stop_lock_wait_ms"] = round(guarded_stop.lock_wait_ms, 3)
+        result["stop_enforcement_ms"] = round(
+            (guarded_stop.committed_at - result["stop_requested_at"]).total_seconds() * 1000, 3
+        )
     return result

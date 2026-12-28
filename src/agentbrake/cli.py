@@ -89,6 +89,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--http-mode", choices=("detached", "cooperative"),
         help="test an accepted request against a separate loopback HTTP service",
     )
+    worker_boundary.add_argument(
+        "--commit-guard", choices=("stop-first", "worker-first"),
+        help="serialize the stop and PostgreSQL commit, with the chosen lock ordering",
+    )
     return parser
 
 
@@ -116,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
                 retry_on_restart=args.retry_on_restart,
                 stop_commit_race=args.stop_commit_race,
                 http_mode=args.http_mode,
+                commit_guard=args.commit_guard,
             ))
             if args.json:
                 print(json.dumps(result, indent=2, default=str))
@@ -125,6 +130,11 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"Worker mode: {result['worker_mode']}")
                 if "retry_status" in result:
                     print(f"Retry status: {result['retry_status']}")
+                if "commit_guard" in result:
+                    print(f"Commit guard: {result['commit_guard']}")
+                    print(f"Stop lock wait: {result['stop_lock_wait_ms']} ms")
+                    print(f"Stop request to enforcement: {result['stop_enforcement_ms']} ms")
+                    print(f"Post-stop writes: {result['post_stop_effects']}")
                 if "http_ledger" in result:
                     print(f"HTTP mode: {result['http_mode']}")
                     print(f"Completed HTTP effects: {len(result['effects'])}")
