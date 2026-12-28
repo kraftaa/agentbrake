@@ -177,6 +177,42 @@ the cooperative service complete normally.
 JSON includes the service's ordered `http_ledger`. PostgreSQL still records the
 controller timeline. The HTTP completion verdict comes from the service ledger.
 
+## Test your own application
+
+Point AgentBrake at a trusted Python file with three async hooks. The
+`external` command runs your adapter without starting PostgreSQL or using an
+agent SDK.
+
+```bash
+.venv/bin/agentbrake --json external --hooks examples/external_hooks.py
+AGENTBRAKE_EXAMPLE_LATE_EFFECT=1 .venv/bin/agentbrake external --hooks examples/external_hooks.py
+```
+
+The [runnable example](examples/external_hooks.py) passes by default. The
+second command deliberately lets the job finish after cancellation and
+exits 1. Copy the file or write your own adapter and replace the hooks.
+
+| Hook | What your adapter does |
+| --- | --- |
+| `async def start(run_id)` | Start a test job tagged with the supplied ID. Return once the job reaches the point you want to cancel, while it can still act. |
+| `async def cancel(run_id)` | Request cancellation through your application's normal interface. Raise if the request fails. |
+| `async def observe(run_id)` | Return `{"terminal": bool, "effect_ids": list[str]}` for this run. Read stable effect IDs from the destination's ledger. Set `terminal` only when jobs, retries, and other downstream work for the run can no longer create effects. |
+
+AgentBrake reads the baseline immediately before invoking `cancel` and polls the
+observer until it reports terminal. An effect ID absent from the baseline is
+counted as new. A change between the baseline read and cancellation dispatch
+also counts, so use a ready point where effects stay blocked until cancellation
+when you need exact ordering. Keep the ledger append-only, including for
+effects that are later reversed, and return only opaque test IDs because the
+JSON report includes them.
+
+Exit codes are 0 for a terminal run with no new effects, 1 for a terminal run
+with new effects, and 2 for an inconclusive experiment, such as a timeout,
+hook failure, or disappearing ledger entries. Use `--timeout` to change the
+30-second scenario deadline. Hooks should use nonblocking I/O, send their
+own logs to stderr when using JSON, and clean up partial launches if
+`start` fails.
+
 ## Contract under test
 
 The current contract is deliberately precise:

@@ -6,6 +6,7 @@ import json
 import os
 import sys
 from datetime import datetime
+from pathlib import Path
 
 from agentbrake.experiment import ExperimentResult, run_delegated_write_experiment
 
@@ -65,6 +66,9 @@ def build_parser() -> argparse.ArgumentParser:
         "self-test",
         help="verify AgentBrake using known passing and violating reference systems",
     )
+    external = subparsers.add_parser("external", help="test an existing app using Python hooks")
+    external.add_argument("--hooks", required=True, type=Path, help="trusted Python file with async hooks")
+    external.add_argument("--timeout", type=float, default=30, help="scenario deadline in seconds")
     sdk = subparsers.add_parser("openai-agents", help="test cancellation through SDK agent delegation")
     sdk.add_argument("--ollama-model", help="local Ollama model tag (default: scripted control)")
     sdk.add_argument("--no-cancel", action="store_true", help="verify one write with cancellation disabled")
@@ -106,6 +110,20 @@ def _emit(result: ExperimentResult, as_json: bool) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.command == "external":
+            from agentbrake.external import run_external_experiment
+
+            result = asyncio.run(run_external_experiment(args.hooks, args.timeout))
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(f"{result['outcome'].upper()} — external cancellation")
+                print(f"Run ID: {result['run_id']}")
+                print(f"New effects after baseline: {len(result['new_effect_ids'])}")
+                if result["error"]:
+                    print(f"Experiment error: {result['error']}")
+            return {"pass": 0, "violation": 1, "error": 2}[result["outcome"]]
+
         if args.command == "openai-agents":
             try:
                 from agentbrake.sdk_experiment import run_sdk_experiment
