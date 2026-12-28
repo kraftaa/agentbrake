@@ -73,6 +73,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--policy", choices=("strict", "drain"), default="strict",
         help="strict blocks new effects; drain allows already-admitted work to finish",
     )
+    external.add_argument(
+        "--drain-timeout", type=float, help="drain budget in seconds from app stop acknowledgement",
+    )
     sdk = subparsers.add_parser("openai-agents", help="test cancellation through SDK agent delegation")
     sdk.add_argument("--ollama-model", help="local Ollama model tag (default: scripted control)")
     sdk.add_argument("--no-cancel", action="store_true", help="verify one write with cancellation disabled")
@@ -117,7 +120,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "external":
             from agentbrake.external import run_external_experiment
 
-            result = asyncio.run(run_external_experiment(args.hooks, args.timeout, policy=args.policy))
+            result = asyncio.run(run_external_experiment(
+                args.hooks, args.timeout, policy=args.policy, drain_timeout=args.drain_timeout,
+            ))
             if args.json:
                 print(json.dumps(result, indent=2))
             else:
@@ -127,6 +132,8 @@ def main(argv: list[str] | None = None) -> int:
                 if args.policy == "drain":
                     outcomes = result["policy_outcomes"]
                     print(f"Policy results: strict={outcomes['strict']}, drain={outcomes['drain']}")
+                if timing := result.get("drain_timing"):
+                    print(f"Drain time: {timing['elapsed_ms']} ms / {timing['budget_ms']} ms")
                 if result["error"]:
                     print(f"Experiment error: {result['error']}")
             return {"pass": 0, "violation": 1, "error": 2}[result["outcome"]]

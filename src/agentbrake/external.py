@@ -48,6 +48,7 @@ def _snapshot(value: Any) -> tuple[bool, set[str]]:
 
 async def run_external_experiment(
     path: Path, timeout: float = 30, *, policy: str = "strict",
+    drain_timeout: float | None = None,
 ) -> dict[str, Any]:
     """Score the run under strict stop and, when requested, drain."""
     run_id = str(uuid.uuid4())
@@ -58,6 +59,8 @@ async def run_external_experiment(
     baseline_admissions = set()
     admitted = set()
     stop_admissions = None
+    acknowledged_at = None
+    drain_elapsed = None
     baseline_captured = False
     started = cancel_attempted = terminal = False
     phase = "load"
@@ -71,6 +74,11 @@ async def run_external_experiment(
             raise HookContractError("--timeout must be a finite positive number")
         if policy not in {"strict", "drain"}:
             raise HookContractError("policy must be strict or drain")
+        if drain_timeout is not None:
+            if policy != "drain":
+                raise HookContractError("--drain-timeout requires --policy drain")
+            if not math.isfinite(drain_timeout * 1000) or drain_timeout <= 0:
+                raise HookContractError("--drain-timeout must be a finite positive number")
         hooks = _load_hooks(path)
         async with asyncio.timeout(timeout):
             phase = "start"
@@ -91,9 +99,12 @@ async def run_external_experiment(
                 admitted = baseline_admissions
                 if snapshot.get("stop_admitted_effect_ids") is not None:
                     raise HookContractError("Stop admission evidence was present before cancellation")
+                if drain_timeout is not None and snapshot.get("stop_ack_monotonic") is not None:
+                    raise HookContractError("Stop acknowledgement was present before cancellation")
 
             phase = "cancel"
             cancel_attempted = True
+            cancel_requested_at = time.monotonic()
             event("cancel_requested")
             await hooks["cancel"](run_id)
             event("cancel_hook_returned")
@@ -101,6 +112,7 @@ async def run_external_experiment(
             phase = "observe"
             while True:
                 snapshot = await hooks["observe"](run_id)
+                observed_at = time.monotonic()
                 terminal, ids = _snapshot(snapshot)
                 if not observed <= ids:
                     raise HookContractError("Effect IDs disappeared from the destination ledger")
@@ -119,7 +131,16 @@ async def run_external_experiment(
                         stop_admissions = cutoff
                     elif stop_admissions is not None or terminal:
                         raise HookContractError("Drain requires admission evidence at stop acknowledgement")
+                    if drain_timeout is not None and stop_admissions is not None:
+                        ack = snapshot.get("stop_ack_monotonic")
+                        if type(ack) not in {int, float} or not cancel_requested_at <= ack <= observed_at:
+                            raise HookContractError("Drain deadline requires a valid stop acknowledgement time")
+                        if acknowledged_at is not None and acknowledged_at != ack:
+                            raise HookContractError("Stop acknowledgement time changed")
+                        acknowledged_at = ack
                 if terminal:
+                    if acknowledged_at is not None:
+                        drain_elapsed = observed_at - acknowledged_at
                     event("app_terminal")
                     break
                 await asyncio.sleep(0.05)
@@ -144,6 +165,9 @@ async def run_external_experiment(
     new_ids = sorted(observed - baseline)
     policy_outcomes = {"strict": "error" if error else "violation" if new_ids else "pass"}
     drain_evidence = None
+    deadline_met = None
+    if drain_timeout is not None and drain_elapsed is not None:
+        deadline_met = drain_elapsed <= drain_timeout
     if policy == "drain":
         policy_outcomes["drain"] = "error"
         if stop_admissions is not None:
@@ -155,7 +179,8 @@ async def run_external_experiment(
                 "unapproved_effect_ids": unexpected_effects,
             }
             if not error:
-                policy_outcomes["drain"] = "violation" if late_admissions or unexpected_effects else "pass"
+                violated = bool(late_admissions or unexpected_effects) or deadline_met is False
+                policy_outcomes["drain"] = "violation" if violated else "pass"
 
     result = {
         "schema_version": "external-1.0",
@@ -172,4 +197,10 @@ async def run_external_experiment(
     }
     if drain_evidence is not None:
         result["drain_evidence"] = drain_evidence
+    if drain_timeout is not None and policy == "drain" and drain_elapsed is not None:
+        result["drain_timing"] = {
+            "budget_ms": round(drain_timeout * 1000, 3),
+            "elapsed_ms": round(drain_elapsed * 1000, 3),
+            "deadline_met": deadline_met,
+        }
     return result

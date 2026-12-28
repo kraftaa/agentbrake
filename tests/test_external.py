@@ -1,9 +1,11 @@
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from agentbrake import external
 from agentbrake.cli import main
 from agentbrake.external import run_external_experiment
 
@@ -152,3 +154,55 @@ async def observe(run_id):
     result = asyncio.run(run_external_experiment(hooks, policy="drain"))
     assert result["outcome"] == "error"
     assert "changed after acknowledgement" in result["error"]
+
+
+@pytest.mark.parametrize(("after_ack", "expected", "deadline_met"), [
+    (0.75, "pass", True),
+    (1.0, "pass", True),
+    (1.25, "violation", False),
+    (None, "error", None),
+])
+def test_drain_deadline_is_measured_from_acknowledgement(
+    tmp_path, monkeypatch, after_ack, expected, deadline_met,
+):
+    clock = SimpleNamespace(now=10.0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(external, "time", clock)
+    hooks = tmp_path / "hooks.py"
+    hooks.write_text(
+        f"""from agentbrake.external import time
+after_ack = {after_ack!r}
+acknowledged_at = None
+cancelled = False
+async def start(run_id):
+    pass
+async def cancel(run_id):
+    global acknowledged_at, cancelled
+    time.now += 5
+    if after_ack is not None:
+        acknowledged_at = time.monotonic()
+        time.now += after_ack
+    cancelled = True
+async def observe(run_id):
+    return {{
+        "terminal": cancelled,
+        "admitted_effect_ids": ["held"],
+        "stop_admitted_effect_ids": ["held"] if cancelled else None,
+        "stop_ack_monotonic": acknowledged_at,
+        "effect_ids": ["held"] if cancelled else [],
+    }}
+""",
+        encoding="utf-8",
+    )
+    result = asyncio.run(run_external_experiment(hooks, policy="drain", drain_timeout=1))
+    assert result["outcome"] == expected
+    if after_ack is None:
+        assert "requires a valid stop acknowledgement time" in result["error"]
+        assert "drain_timing" not in result
+    else:
+        assert result["policy_outcomes"] == {"strict": "violation", "drain": expected}
+        assert result["drain_timing"] == {
+            "budget_ms": 1000,
+            "elapsed_ms": after_ack * 1000,
+            "deadline_met": deadline_met,
+        }

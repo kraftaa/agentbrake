@@ -224,9 +224,18 @@ a new effect lacks an admission at the cutoff. In drain mode, JSON includes
 both verdicts under `policy_outcomes`, based on the same run. See the
 [WorkloadGuard example](docs/workloadguard-cancellation.md#continuous-integration).
 
+To check a shutdown budget, use `--policy drain --drain-timeout SECONDS`.
+When the hook observes the stop acknowledgement, capture `time.monotonic()`
+in the hook process alongside the stop admission list. Return that fixed
+value as `stop_ack_monotonic` in subsequent snapshots. AgentBrake measures
+from acknowledgement to its first terminal observation, including observer
+latency. A terminal observation after the budget is a drain violation even
+if all effects belong to work admitted before the stop. The JSON
+`drain_timing` field reports the budget, elapsed time, and verdict.
+
 Exit codes are 0 for a pass under the selected policy, 1 for a violation, and
 2 for an inconclusive experiment, such as a timeout, hook failure, or missing
-drain evidence. Use `--timeout` to change the 30-second scenario deadline.
+drain evidence. Use `--timeout` to change the independent 30-second scenario deadline.
 Hooks should use nonblocking I/O, send their own logs to stderr when using
 JSON, and clean up partial launches if `start` fails.
 

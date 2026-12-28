@@ -6,6 +6,7 @@ import os
 import re
 import signal
 import sys
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,7 @@ from psycopg import sql
 ROOT = Path(__file__).resolve().parent
 ANSI_ESCAPE = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 TASK_ADMISSION = re.compile(rb"\badmitted task\s+task=([a-z_]+)\b")
+DRAIN_BUDGET_SECONDS = 3.0
 
 
 @dataclass
@@ -31,6 +33,7 @@ class Job:
     checkpoint_ids: list[str] = field(default_factory=list)
     admitted_tasks: list[str] = field(default_factory=list)
     stop_admitted_tasks: list[str] | None = None
+    stop_ack_monotonic: float | None = None
 
 
 jobs: dict[str, Job] = {}
@@ -43,6 +46,7 @@ async def _read_logs(job: Job) -> None:
         if admitted:
             job.admitted_tasks.append(admitted[1].decode())
         if b"shutdown requested; waiting for active transactions" in raw and not job.acknowledged.is_set():
+            job.stop_ack_monotonic = time.monotonic()
             job.stop_admitted_tasks = list(job.admitted_tasks)
             job.acknowledged.set()
 
@@ -116,6 +120,8 @@ async def cancel(run_id: str) -> None:
         }), file=sys.stderr)
         if at_ack["effect_ids"]:
             raise RuntimeError("Effect visible before releasing the fixture lock")
+        if os.environ.get("AB_WG_FORCE_LATE_DRAIN") == "1":
+            await asyncio.sleep(DRAIN_BUDGET_SECONDS + 0.25)
     except BaseException:
         await _kill_if_running(job)
         raise
@@ -158,6 +164,7 @@ async def observe(run_id: str) -> dict:
         **snapshot,
         "admitted_effect_ids": list(job.admitted_tasks),
         "stop_admitted_effect_ids": job.stop_admitted_tasks,
+        "stop_ack_monotonic": job.stop_ack_monotonic,
     }
 
 

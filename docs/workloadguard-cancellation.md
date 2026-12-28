@@ -58,10 +58,14 @@ v0.5.0 and runs `run_probe.py --verify` on disposable PostgreSQL. The
 verification requires both tasks to be admitted and committed in the control.
 After SIGINT, it requires an empty ledger at acknowledgment, an
 `interrupted` report, and exactly one admitted task, committed effect, and
-checkpoint, all for `held`. The adapter freezes its admission list when it
-reads WorkloadGuard's shutdown acknowledgement. AgentBrake must score that
-same run as a strict-stop violation and a drain pass. The verification
-command returns zero when all those assertions hold.
+checkpoint, all for `held`. The adapter freezes its admission list and
+records the clock time when it reads WorkloadGuard's shutdown acknowledgement.
+Both cancellation runs have the same 3-second drain budget. The first
+releases the lock as soon as acknowledgement is verified. AgentBrake must
+score that run as a strict-stop violation and a drain pass. The second
+holds the lock beyond the budget. Its admission and commit evidence is the
+same, and it must fail drain on timing. The verification command returns
+zero when all assertions hold.
 
 ```bash
 .venv/bin/python examples/workloadguard/run_probe.py --verify
