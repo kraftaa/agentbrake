@@ -191,6 +191,7 @@ AGENTBRAKE_EXAMPLE_LATE_EFFECT=1 .venv/bin/agentbrake external --hooks examples/
 The [runnable example](examples/external_hooks.py) passes by default. The
 second command deliberately lets the job finish after cancellation and
 exits 1. Copy the file or write your own adapter and replace the hooks.
+For a real CLI integration, see the [WorkloadGuard adapter and test report](docs/workloadguard-cancellation.md).
 
 | Hook | What your adapter does |
 | --- | --- |

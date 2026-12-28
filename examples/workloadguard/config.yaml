@@ -1,0 +1,36 @@
+version: 1
+source:
+  connection: ${PROBE_DSN}
+  provider: postgres
+  metrics:
+    cpu_percent_query: "SELECT 25.0::float8"
+    replication_lag_seconds_query: "SELECT 0.0::float8"
+destination:
+  connection: ${PROBE_DSN}
+protection:
+  cpu_target_percent: 60
+  cpu_hard_limit_percent: 80
+  max_replication_lag_seconds: 10
+  max_extraction_connections: 1
+  max_metrics_age_seconds: 120
+  fail_closed: true
+  required_metrics: [cpu_percent, replication_lag_seconds]
+execution:
+  deadline_minutes: 5
+  min_concurrency: 1
+  max_concurrency: 1
+  initial_concurrency: 1
+  cooldown_seconds: 1
+  metrics_interval_seconds: 1
+  statement_timeout_seconds: 45
+workloads:
+  - name: held
+    sql_file: held.sql
+    estimated_seconds: 1
+  - name: queued
+    sql_file: queued.sql
+    estimated_seconds: 1
+    depends_on: [held]
+report:
+  formats: [json]
+  directory: ${PROBE_REPORT_DIR}
