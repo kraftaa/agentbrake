@@ -232,6 +232,11 @@ from acknowledgement to its first terminal observation, including observer
 latency. A terminal observation after the budget is a drain violation even
 if all effects belong to work admitted before the stop. The JSON
 `drain_timing` field reports the budget, elapsed time, and verdict.
+If a fresh poll started after the deadline still sees work running, AgentBrake
+returns a drain violation immediately. A lost observer or unobserved shutdown
+acknowledgement is inconclusive unless an earlier poll already proved a
+violation. Test fixtures may define an optional `async def cleanup(run_id)`
+to release held work or tear down test resources after observation ends.
 
 Exit codes are 0 for a pass under the selected policy, 1 for a violation, and
 2 for an inconclusive experiment, such as a timeout, hook failure, or missing

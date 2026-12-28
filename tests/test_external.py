@@ -206,3 +206,52 @@ async def observe(run_id):
             "elapsed_ms": after_ack * 1000,
             "deadline_met": deadline_met,
         }
+
+
+@pytest.mark.parametrize(("fresh", "outcome"), [(True, "violation"), (False, "error")])
+def test_running_past_drain_deadline_requires_a_fresh_observation(
+    tmp_path, monkeypatch, fresh, outcome,
+):
+    clock = SimpleNamespace(now=10.0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(external, "time", clock)
+    hooks = tmp_path / "hooks.py"
+    hooks.write_text(
+        f"""from agentbrake.external import time
+ack = None
+observations = 0
+async def start(run_id):
+    pass
+async def cancel(run_id):
+    global ack
+    ack = time.monotonic()
+    if {fresh!r}:
+        time.now += 2
+async def observe(run_id):
+    global observations
+    if ack is not None:
+        observations += 1
+        if observations > 1:
+            raise ConnectionError("fixture observer lost")
+        time.now += 2
+    return {{
+        "terminal": False, "effect_ids": [], "admitted_effect_ids": ["held"],
+        "stop_admitted_effect_ids": ["held"] if ack is not None else None,
+        "stop_ack_monotonic": ack,
+    }}
+async def cleanup(run_id):
+    pass
+""",
+        encoding="utf-8",
+    )
+    result = asyncio.run(run_external_experiment(hooks, policy="drain", drain_timeout=1))
+    assert result["outcome"] == outcome
+    assert result["policy_outcomes"]["strict"] == "error"
+    assert result["cleanup_succeeded"] is True
+    assert not result["terminal"]
+    assert result["timeline"][-1]["kind"] == "cleanup_finished"
+    if fresh:
+        assert result["drain_timing"] == {"budget_ms": 1000, "elapsed_ms": 2000, "deadline_met": False}
+    else:
+        assert result["error"] == "observe failed (ConnectionError)"
+        assert "drain_timing" not in result

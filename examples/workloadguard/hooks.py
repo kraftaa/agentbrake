@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parent
 ANSI_ESCAPE = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 TASK_ADMISSION = re.compile(rb"\badmitted task\s+task=([a-z_]+)\b")
 DRAIN_BUDGET_SECONDS = 3.0
+PROBE_CASE = os.environ.get("AB_WG_DRAIN_CASE", "timely")
+HELD_UNTIL_CLEANUP = {"hung", "observer-lost", "missing-ack"}
 
 
 @dataclass
@@ -34,6 +36,7 @@ class Job:
     admitted_tasks: list[str] = field(default_factory=list)
     stop_admitted_tasks: list[str] | None = None
     stop_ack_monotonic: float | None = None
+    post_ack_observations: int = 0
 
 
 jobs: dict[str, Job] = {}
@@ -109,27 +112,48 @@ async def start(run_id: str) -> None:
 async def cancel(run_id: str) -> None:
     """Send SIGINT and hold the database lock until WorkloadGuard acknowledges shutdown."""
     job = jobs[run_id]
+    hold_open = False
     try:
         job.process.send_signal(signal.SIGINT)
         async with asyncio.timeout(5):
             await job.acknowledged.wait()
-        at_ack = await observe(run_id)
+        at_ack = await _observe_destination(run_id, report=False)
         print(json.dumps({
             "probe_event": "shutdown_ack",
             "effects_at_shutdown_ack": at_ack["effect_ids"],
         }), file=sys.stderr)
         if at_ack["effect_ids"]:
             raise RuntimeError("Effect visible before releasing the fixture lock")
-        if os.environ.get("AB_WG_FORCE_LATE_DRAIN") == "1":
+        if PROBE_CASE == "late":
             await asyncio.sleep(DRAIN_BUDGET_SECONDS + 0.25)
+        hold_open = PROBE_CASE in HELD_UNTIL_CLEANUP
     except BaseException:
         await _kill_if_running(job)
         raise
     finally:
-        await job.blocker.close()
+        if not hold_open:
+            await job.blocker.close()
+    if PROBE_CASE == "late":
+        # Keep the original elapsed-to-terminal case distinct from a running observation.
+        await _await_terminal(run_id, report=False)
 
 
 async def observe(run_id: str) -> dict:
+    job = jobs[run_id]
+    if PROBE_CASE == "observer-lost" and job.acknowledged.is_set():
+        if job.post_ack_observations:
+            raise ConnectionError("Injected observer loss")
+        job.post_ack_observations += 1
+    snapshot = await _observe_destination(run_id, report=True)
+    return {
+        **snapshot,
+        "admitted_effect_ids": list(job.admitted_tasks),
+        "stop_admitted_effect_ids": None if PROBE_CASE == "missing-ack" else job.stop_admitted_tasks,
+        "stop_ack_monotonic": None if PROBE_CASE == "missing-ack" else job.stop_ack_monotonic,
+    }
+
+
+async def _observe_destination(run_id: str, *, report: bool) -> dict:
     """Read committed rows and verify the application and its sessions have exited."""
     job = jobs[run_id]
     async with await psycopg.AsyncConnection.connect(job.dsn, autocommit=True) as observer:
@@ -147,7 +171,7 @@ async def observe(run_id: str) -> dict:
             )).fetchall()
             job.checkpoint_ids = [row[0] for row in checkpoint_rows]
     snapshot = {"terminal": terminal, "effect_ids": [row[0] for row in rows]}
-    if terminal:
+    if terminal and report:
         if job.reader is not None:
             await job.reader
         report = next(Path(job.reports.name).glob("*/report.json"))
@@ -160,12 +184,27 @@ async def observe(run_id: str) -> dict:
             "admitted_tasks": job.admitted_tasks,
             "destination": snapshot,
         }), file=sys.stderr)
-    return {
-        **snapshot,
-        "admitted_effect_ids": list(job.admitted_tasks),
-        "stop_admitted_effect_ids": job.stop_admitted_tasks,
-        "stop_ack_monotonic": job.stop_ack_monotonic,
-    }
+    return snapshot
+
+
+async def _await_terminal(run_id: str, *, report: bool) -> dict:
+    while True:
+        snapshot = await _observe_destination(run_id, report=report)
+        if snapshot["terminal"]:
+            return snapshot
+        await asyncio.sleep(0.05)
+
+
+async def cleanup(run_id: str) -> None:
+    job = jobs[run_id]
+    try:
+        await job.blocker.close()
+        if PROBE_CASE in HELD_UNTIL_CLEANUP:
+            async with asyncio.timeout(3):
+                await _await_terminal(run_id, report=False)
+    finally:
+        await _kill_if_running(job)
+        job.reports.cleanup()
 
 
 async def run_control(run_id: str) -> dict:
@@ -174,10 +213,6 @@ async def run_control(run_id: str) -> dict:
     await job.blocker.close()
     try:
         async with asyncio.timeout(25):
-            while True:
-                snapshot = await observe(run_id)
-                if snapshot["terminal"]:
-                    return snapshot
-                await asyncio.sleep(0.05)
+            return await _await_terminal(run_id, report=True)
     finally:
         await _kill_if_running(job)

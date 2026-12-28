@@ -67,6 +67,13 @@ holds the lock beyond the budget. Its admission and commit evidence is the
 same, and it must fail drain on timing. The verification command returns
 zero when all assertions hold.
 
+Three additional runs hold the advisory lock until cleanup. The normal
+observer verifies the worker is still running past the budget and AgentBrake
+returns a drain violation. Two controls inject observer loss and withhold
+shutdown-acknowledgement evidence, respectively. Both return inconclusive.
+The cleanup hook releases the lock and waits for WorkloadGuard to exit,
+independently of the verdict.
+
 ```bash
 .venv/bin/python examples/workloadguard/run_probe.py --verify
 ```

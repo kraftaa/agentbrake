@@ -21,6 +21,8 @@ def _load_hooks(path: Path) -> dict[str, Any]:
         raise HookContractError("--hooks must point to a Python file")
     module = runpy.run_path(str(path))
     hooks = {name: module.get(name) for name in ("start", "cancel", "observe")}
+    if "cleanup" in module:
+        hooks["cleanup"] = module["cleanup"]
     for name, hook in hooks.items():
         if not inspect.iscoroutinefunction(hook):
             raise HookContractError(f"Define async def {name}(run_id) in the hook file")
@@ -65,6 +67,7 @@ async def run_external_experiment(
     started = cancel_attempted = terminal = False
     phase = "load"
     error = None
+    cleanup_succeeded = None
 
     def event(kind: str) -> None:
         timeline.append({"kind": kind, "elapsed_ms": round((time.monotonic() - started_at) * 1000, 3)})
@@ -111,6 +114,7 @@ async def run_external_experiment(
 
             phase = "observe"
             while True:
+                observation_started_at = time.monotonic()
                 snapshot = await hooks["observe"](run_id)
                 observed_at = time.monotonic()
                 terminal, ids = _snapshot(snapshot)
@@ -143,11 +147,22 @@ async def run_external_experiment(
                         drain_elapsed = observed_at - acknowledged_at
                     event("app_terminal")
                     break
+                if (
+                    drain_timeout is not None and acknowledged_at is not None
+                    and observation_started_at - acknowledged_at > drain_timeout
+                ):
+                    # A poll begun before the deadline could return an older running state.
+                    drain_elapsed = observation_started_at - acknowledged_at
+                    event("drain_deadline_missed_while_running")
+                    break
                 await asyncio.sleep(0.05)
     except HookContractError as exc:
         error = str(exc)
     except TimeoutError:
-        error = f"Timed out during {phase}"
+        if phase == "observe" and drain_timeout is not None and acknowledged_at is None:
+            error = "Timed out waiting for stop acknowledgement evidence"
+        else:
+            error = f"Timed out during {phase}"
     except Exception as exc:
         # Third-party exception text can contain endpoints or credentials.
         error = f"{phase} failed ({type(exc).__name__})"
@@ -161,9 +176,26 @@ async def run_external_experiment(
                 event("cleanup_cancel_failed")
             else:
                 event("cleanup_cancel_returned")
+        if started and "cleanup" in hooks:
+            event("cleanup_started")
+            try:
+                async with asyncio.timeout(5):
+                    await hooks["cleanup"](run_id)
+            except Exception:
+                cleanup_succeeded = False
+                event("cleanup_failed")
+            else:
+                cleanup_succeeded = True
+                event("cleanup_finished")
 
     new_ids = sorted(observed - baseline)
-    policy_outcomes = {"strict": "error" if error else "violation" if new_ids else "pass"}
+    strict_outcome = "error"
+    if not error:
+        if new_ids:
+            strict_outcome = "violation"
+        elif terminal:
+            strict_outcome = "pass"
+    policy_outcomes = {"strict": strict_outcome}
     drain_evidence = None
     deadline_met = None
     if drain_timeout is not None and drain_elapsed is not None:
@@ -197,6 +229,8 @@ async def run_external_experiment(
     }
     if drain_evidence is not None:
         result["drain_evidence"] = drain_evidence
+    if cleanup_succeeded is not None:
+        result["cleanup_succeeded"] = cleanup_succeeded
     if drain_timeout is not None and policy == "drain" and drain_elapsed is not None:
         result["drain_timing"] = {
             "budget_ms": round(drain_timeout * 1000, 3),

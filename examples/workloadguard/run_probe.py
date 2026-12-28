@@ -12,9 +12,9 @@ from hooks import DRAIN_BUDGET_SECONDS, jobs, run_control
 
 
 def verify_cancelled_probe(
-    exit_code: int, output: bytes, evidence: bytes, *, deadline_met: bool,
+    exit_code: int, output: bytes, evidence: bytes, *, case: str,
 ) -> None:
-    expected_exit = 0 if deadline_met else 1
+    expected_exit = {"timely": 0, "late": 1, "hung": 1, "observer-lost": 2, "missing-ack": 2}[case]
     if exit_code != expected_exit:
         raise RuntimeError(f"Expected AgentBrake exit {expected_exit}, got {exit_code}")
     result = json.loads(output)
@@ -35,9 +35,15 @@ def verify_cancelled_probe(
     }
     if ack.get("effects_at_shutdown_ack") != []:
         raise RuntimeError("Expected no committed effects when WorkloadGuard acknowledged SIGINT")
+    if result["policy"] != "drain" or result["cleanup_succeeded"] is not True:
+        raise RuntimeError("Expected a drain verdict and successful fixture cleanup")
+    if case in {"hung", "observer-lost", "missing-ack"}:
+        verify_held_probe(result, case)
+        return
     for key, value in expected.items():
         if final.get(key) != value:
             raise RuntimeError(f"Unexpected WorkloadGuard result for {key}")
+    deadline_met = case == "timely"
     drain_outcome = "pass" if deadline_met else "violation"
     if (
         result["policy"] != "drain" or result["outcome"] != drain_outcome
@@ -57,20 +63,41 @@ def verify_cancelled_probe(
         raise RuntimeError("Drain time did not match the expected deadline result")
 
 
-async def run_cancelled_probe(verify: bool, *, force_late: bool = False) -> int:
+def verify_held_probe(result: dict, case: str) -> None:
+    if result["terminal"] or result["new_effect_ids"] or result["policy_outcomes"]["strict"] != "error":
+        raise RuntimeError("The fixture must still be held with no proven strict-stop outcome")
+    if case == "hung":
+        if (
+            result["outcome"] != "violation"
+            or result["error"] is not None
+            or result["drain_timing"]["deadline_met"] is not False
+            or "drain_deadline_missed_while_running" not in {event["kind"] for event in result["timeline"]}
+        ):
+            raise RuntimeError("A live observation past the deadline must prove a drain violation")
+    else:
+        expected_error = {
+            "observer-lost": "observe failed (ConnectionError)",
+            "missing-ack": "Timed out waiting for stop acknowledgement evidence",
+        }[case]
+        if result["outcome"] != "error" or result["error"] != expected_error or "drain_timing" in result:
+            raise RuntimeError(f"Expected inconclusive drain evidence for {case}")
+
+
+async def run_cancelled_probe(verify: bool, *, case: str = "timely") -> int:
     policy_args = ("--policy", "drain", "--drain-timeout", str(DRAIN_BUDGET_SECONDS)) if verify else ()
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-m", "agentbrake", "--json", "external",
-        "--hooks", str(Path(__file__).with_name("hooks.py")), "--timeout", "25",
+        "--hooks", str(Path(__file__).with_name("hooks.py")),
+        "--timeout", "8" if case == "missing-ack" else "25",
         *policy_args,
-        env={**os.environ, "AB_WG_FORCE_LATE_DRAIN": "1" if force_late else "0"},
+        env={**os.environ, "AB_WG_DRAIN_CASE": case},
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
     output, evidence = await process.communicate()
     sys.stdout.buffer.write(output)
     sys.stderr.buffer.write(evidence)
     if verify:
-        verify_cancelled_probe(process.returncode, output, evidence, deadline_met=not force_late)
+        verify_cancelled_probe(process.returncode, output, evidence, case=case)
     return process.returncode
 
 
@@ -84,8 +111,11 @@ async def main(verify: bool) -> int:
     exit_code = await run_cancelled_probe(verify)
     if verify:
         print("PASS — one WorkloadGuard run failed strict stop and passed drain")
-        await run_cancelled_probe(verify, force_late=True)
+        await run_cancelled_probe(verify, case="late")
         print("PASS — timely drain passed and delayed drain failed the deadline")
+        for case in ("hung", "observer-lost", "missing-ack"):
+            await run_cancelled_probe(verify, case=case)
+        print("PASS — hung drain violated the deadline; observer loss and missing acknowledgement were inconclusive")
         return 0
     return exit_code
 
